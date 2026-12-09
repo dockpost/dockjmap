@@ -12,7 +12,9 @@ use stillpost_jmap::{
 };
 use stillpost_model::{self as model, AccountId};
 
-wit_bindgen::generate!({ world: "provider", path: "../../wit" });
+wit_bindgen::generate!({ world: "mail-and-calendar-provider", path: "../../wit" });
+
+mod calendar;
 
 use exports::stillpost::mail::account::{self, SignedIn};
 use exports::stillpost::mail::store::{self, Account, Changes, Error, States};
