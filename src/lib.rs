@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use stillpost_jmap::{
-    CallId, ChangesResponse, EmailBody, EmailQuery, EmailSummary, GetResponse, Request, Response,
-    Session,
+    CallId, ChangesResponse, EmailBody, EmailQuery, EmailSummary, EmailUpdate, GetResponse,
+    Request, Response, Session, SetResponse,
 };
 use stillpost_model::{self as model, AccountId};
 
@@ -70,6 +70,33 @@ impl store::Guest for Jmap {
                 html: body.html(),
                 text: body.text(),
             }))
+    }
+
+    fn update(account: Account, email: String, update: store::EmailUpdate) -> Result<(), Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        let update = EmailUpdate {
+            mailboxes: update.mailboxes,
+            seen: update.seen,
+            flagged: update.flagged,
+        };
+        let call = request.email_set_update(&account.remote_id, &email, &update);
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: SetResponse = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        match result.refused(&email) {
+            Some(error) => Err(Error::Failed(format!(
+                "the server refused the change ({}): {}",
+                error.kind,
+                error.description.as_deref().unwrap_or("no reason given")
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn push_url(account: Account) -> Result<Option<String>, Error> {
