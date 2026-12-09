@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use stillpost_jmap::{
-    CallId, ChangesResponse, EmailQuery, EmailSummary, GetResponse, Request, Response, Session,
+    CallId, ChangesResponse, EmailBody, EmailQuery, EmailSummary, GetResponse, Request, Response,
+    Session,
 };
 use stillpost_model::{self as model, AccountId};
 
@@ -47,6 +48,28 @@ impl store::Guest for Jmap {
         apply_mailboxes(&response, mailbox_calls, &mut changes)?;
         apply_emails(&response, email_calls, &mut changes)?;
         Ok(changes)
+    }
+
+    fn body(account: Account, email: String) -> Result<Option<store::MessageBody>, Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        let call = request.email_get_body(&account.remote_id, &email);
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<EmailBody> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        Ok(result
+            .list
+            .into_iter()
+            .next()
+            .map(|body| store::MessageBody {
+                html: body.html(),
+                text: body.text(),
+            }))
     }
 
     fn push_url(account: Account) -> Result<Option<String>, Error> {
