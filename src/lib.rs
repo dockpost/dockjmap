@@ -14,6 +14,7 @@ use stillpost_model::{self as model, AccountId};
 
 wit_bindgen::generate!({ world: "provider", path: "../../wit" });
 
+use exports::stillpost::mail::account::{self, SignedIn};
 use exports::stillpost::mail::store::{self, Account, Changes, Error, States};
 use stillpost::mail::http;
 
@@ -21,6 +22,79 @@ use stillpost::mail::http;
 const INITIAL_EMAILS: u64 = 500;
 
 struct Jmap;
+
+/// Redirects followed to the session, all on the origin signed in at.
+const MAX_REDIRECTS: usize = 5;
+
+impl account::Guest for Jmap {
+    /// Fetches the session, following redirects on its origin. An account without mail
+    /// offers nothing, which the core turns down.
+    fn sign_in(server: String) -> Result<SignedIn, account::Error> {
+        let invalid = || account::Error::Failed(format!("{server} is not a URL"));
+        let mut url = url::Url::parse(&server).map_err(|_| invalid())?;
+        if url.path() == "/" {
+            url.set_path("/.well-known/jmap");
+        }
+        for _ in 0..=MAX_REDIRECTS {
+            let request = http::Request {
+                method: http::Method::Get,
+                url: url.to_string(),
+                body: None,
+            };
+            let response = http::send(&request).map_err(|error| match error {
+                http::Error::NotPermitted(reason) => account::Error::NotPermitted(reason),
+                http::Error::Failed(reason) => account::Error::Unreachable(reason),
+            })?;
+            match response.status {
+                200 => return signed_in(&response.body, url.as_str()),
+                301 | 302 | 303 | 307 | 308 => {
+                    let next = response
+                        .location
+                        .and_then(|location| url.join(&location).ok())
+                        .ok_or(account::Error::Failed("a redirect without a target".into()))?;
+                    if next.origin() != url.origin() {
+                        return Err(account::Error::Redirected(next.to_string()));
+                    }
+                    url = next;
+                }
+                401 | 403 => return Err(account::Error::Unauthorized),
+                status @ (429 | 500..) => {
+                    return Err(account::Error::Unreachable(format!(
+                        "the server answered HTTP {status}"
+                    )));
+                }
+                status => {
+                    return Err(account::Error::Failed(format!(
+                        "the server answered HTTP {status}"
+                    )));
+                }
+            }
+        }
+        Err(account::Error::Failed(
+            "the server redirected too many times".into(),
+        ))
+    }
+}
+
+fn signed_in(body: &str, server: &str) -> Result<SignedIn, account::Error> {
+    let session = Session::parse(body).map_err(|e| account::Error::Failed(e.to_string()))?;
+    // Some servers answer rejected credentials with an anonymous session.
+    if session.username.is_empty() {
+        return Err(account::Error::Unauthorized);
+    }
+    let mail = session.mail_account();
+    Ok(SignedIn {
+        remote_id: mail
+            .as_ref()
+            .map(|m| m.remote_id.clone())
+            .unwrap_or_default(),
+        name: mail
+            .as_ref()
+            .map_or_else(|| session.username.clone(), |m| m.name.clone()),
+        server: server.to_owned(),
+        contracts: mail.map(|m| m.contracts).unwrap_or_default(),
+    })
+}
 
 impl store::Guest for Jmap {
     fn sync(account: Account, states: States) -> Result<Changes, Error> {
