@@ -16,9 +16,9 @@ wit_bindgen::generate!({ world: "mail-and-calendar-provider", path: "../../wit" 
 
 mod calendar;
 
-use exports::stillpost::mail::account::{self, SignedIn};
-use exports::stillpost::mail::store::{self, Account, Changes, Error, States};
-use stillpost::mail::http;
+use exports::stillpost::provider::account::{self, SignedIn};
+use exports::stillpost::provider::mail_store::{self as store, Account, Changes, Error, States};
+use stillpost::provider::http;
 
 /// The newest emails fetched on the first sync; older ones are loaded on demand.
 const INITIAL_EMAILS: u64 = 500;

@@ -15,18 +15,18 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stillpost_jmap::{GetResponse, Request, Response, Session, SetResponse};
 
-use crate::exports::stillpost::mail::calendar_store::{
-    self as cal, Account, Changes, Details, Error, Scope, Window,
+use crate::exports::stillpost::provider::calendar_store::{
+    self as cal, Account, Changes, Details, Error, Scope,
 };
-use crate::exports::stillpost::mail::store;
 use crate::{Jmap, http};
+use crate::{failed, refused};
 
 const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 const LOCAL: &str = "%Y-%m-%dT%H:%M:%S";
 
 impl cal::Guest for Jmap {
     /// Checks the events' state first and fetches every event only when it moved on.
-    fn sync(account: Account, state: Option<String>, window: Window) -> Result<Changes, Error> {
+    fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
         let remote = Remote::connect(&account)?;
         let mut request = remote.request();
         let calendars = request.call("Calendar/get", json!({ "accountId": remote.account }));
@@ -161,11 +161,7 @@ struct Remote {
 
 impl Remote {
     fn connect(account: &Account) -> Result<Self, Error> {
-        let session = crate::session(&store::Account {
-            remote_id: account.remote_id.clone(),
-            server: account.server.clone(),
-        })
-        .map_err(from_store)?;
+        let session = crate::session(account)?;
         let calendars = session.primary_accounts.get(CALENDARS).cloned();
         Ok(Self {
             account: calendars.unwrap_or_else(|| account.remote_id.clone()),
@@ -184,8 +180,7 @@ impl Remote {
             http::Method::Post,
             &self.session.api_url,
             Some(request.to_json()),
-        )
-        .map_err(from_store)?;
+        )?;
         Response::parse(&body).map_err(failed)
     }
 
@@ -276,7 +271,7 @@ struct Fields {
 }
 
 /// The occurrences of one event within `window`, overrides applied.
-fn occurrences(event: &Value, window: &Window) -> Vec<cal::Event> {
+fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
     let Some(id) = event["id"].as_str() else {
         return Vec::new();
     };
@@ -325,7 +320,7 @@ fn occurrences(event: &Value, window: &Window) -> Vec<cal::Event> {
 }
 
 /// The local start times the rules produce from shortly before the window to its end.
-fn expand(event: &Value, rules: &[Value], window: &Window) -> BTreeSet<DateTime> {
+fn expand(event: &Value, rules: &[Value], window: &cal::Span) -> BTreeSet<DateTime> {
     let fields: Fields = serde_json::from_value(event.clone()).unwrap_or_default();
     let Some(start) = fields.start.as_deref().and_then(parse_local) else {
         return BTreeSet::new();
@@ -421,7 +416,7 @@ fn to_event(event: &Value, id: String, series: Option<String>) -> Option<cal::Ev
     })
 }
 
-fn overlaps(event: &cal::Event, window: &Window) -> bool {
+fn overlaps(event: &cal::Event, window: &cal::Span) -> bool {
     let midnight = |date: &str| {
         let date = date.parse::<Date>().ok()?;
         let zoned = date.to_zoned_datetime(TimeZone::UTC).ok()?;
@@ -544,23 +539,6 @@ fn local(value: &Value) -> Option<DateTime> {
     value.as_str().and_then(parse_local)
 }
 
-fn from_store(error: store::Error) -> Error {
-    match error {
-        store::Error::Unauthorized => Error::Unauthorized,
-        store::Error::NotPermitted(url) => Error::NotPermitted(url),
-        store::Error::Unreachable(reason) => Error::Unreachable(reason),
-        store::Error::Failed(reason) => Error::Failed(reason),
-    }
-}
-
-fn refused(error: stillpost_jmap::SetError) -> Error {
-    from_store(crate::refused(error))
-}
-
-fn failed(error: impl std::fmt::Display) -> Error {
-    from_store(crate::failed(error))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,8 +552,8 @@ mod tests {
             .as_millisecond()
     }
 
-    fn window() -> Window {
-        Window {
+    fn window() -> cal::Span {
+        cal::Span {
             start: ms("2026-12-01T00:00:00"),
             end: ms("2027-01-31T00:00:00"),
         }
@@ -621,7 +599,7 @@ mod tests {
             "timeZone": "Europe/Berlin", "duration": "PT1H",
             "recurrenceRules": [{ "frequency": "weekly", "byDay": [{ "day": "mo" }], "until": "2027-04-05T23:59:59" }]
         });
-        let window = Window {
+        let window = cal::Span {
             start: ms("2027-03-01T00:00:00"),
             end: ms("2027-05-01T00:00:00"),
         };
