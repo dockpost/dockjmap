@@ -1,0 +1,667 @@
+//! Calendars over JMAP (draft-ietf-jmap-calendars). Servers such as Stalwart don't expand
+//! recurrences, so the provider expands each series within the window itself: an occurrence's
+//! ID is its series' ID and its recurrence ID, such as `c/2026-12-21T10:00:00`.
+
+use std::collections::BTreeSet;
+
+use dockpost_jmap::{GetResponse, Request, Response, Session, SetResponse};
+use occur::Occurrence;
+use occur::jiff::civil::{Date, DateTime};
+use occur::jiff::tz::TimeZone;
+use occur::jiff::{Span, Timestamp, ZonedDateTime};
+use occur::options::{Compat, MultipleRrules, Options};
+use occur::sets::RecurrenceSet;
+use occur::spec::codec::jscal::from_jscal;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::exports::dockpost::provider::calendar_store::{
+    self as cal, Account, Changes, Details, Error, Scope,
+};
+use crate::{Jmap, http};
+use crate::{failed, refused};
+
+const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+const LOCAL: &str = "%Y-%m-%dT%H:%M:%S";
+
+impl cal::Guest for Jmap {
+    /// Checks the events' state first and fetches every event only when it moved on.
+    fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
+        let remote = Remote::connect(&account)?;
+        let mut request = remote.request();
+        let calendars = request.call("Calendar/get", json!({ "accountId": remote.account }));
+        let probe = request.call(
+            "CalendarEvent/get",
+            json!({ "accountId": remote.account, "ids": [] }),
+        );
+        let response = remote.send(&request)?;
+        let calendars: GetResponse<Calendar> = response.get(&calendars).map_err(failed)?;
+        let probe: GetResponse<Value> = response.get(&probe).map_err(failed)?;
+        let calendars = calendars.list.into_iter().map(Calendar::into_wit).collect();
+        let key = |events: &str| format!("{}-{}/{events}", window.start, window.end);
+        if state.as_deref() == Some(key(&probe.state).as_str()) {
+            return Ok(Changes {
+                calendars,
+                events_reset: false,
+                events: Vec::new(),
+                removed_events: Vec::new(),
+                state,
+                more: false,
+            });
+        }
+        // ponytail: fetches every event ever stored; query by date once calendars get large.
+        let mut request = remote.request();
+        let get = request.call(
+            "CalendarEvent/get",
+            json!({ "accountId": remote.account, "ids": null }),
+        );
+        let events: GetResponse<Value> = remote.send(&request)?.get(&get).map_err(failed)?;
+        Ok(Changes {
+            calendars,
+            events_reset: true,
+            events: events
+                .list
+                .iter()
+                .flat_map(|event| occurrences(event, &window))
+                .collect(),
+            removed_events: Vec::new(),
+            state: Some(key(&events.state)),
+            more: false,
+        })
+    }
+
+    fn create(account: Account, details: Details) -> Result<String, Error> {
+        let remote = Remote::connect(&account)?;
+        let mut event = fields(&details);
+        if let Some(recurrence) = &details.recurrence {
+            event.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+        }
+        let mut request = remote.request();
+        let call = request.call(
+            "CalendarEvent/set",
+            json!({ "accountId": remote.account, "create": { "new": event } }),
+        );
+        let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
+        result.created_id("new").map_err(refused)
+    }
+
+    /// A series keeps its rule unless `details` brings one; moving one of its occurrences
+    /// moves every occurrence by as much.
+    fn update(
+        account: Account,
+        event: String,
+        details: Details,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        let remote = Remote::connect(&account)?;
+        let (id, recurrence) = split(&event);
+        let mut patch = fields(&details);
+        match (recurrence, scope) {
+            (Some(recurrence), Scope::Occurrence) => {
+                patch.remove("calendarIds");
+                let mut overrides = remote.overrides(id)?;
+                overrides.insert(recurrence.to_owned(), Value::Object(patch));
+                remote.update(id, json!({ "recurrenceOverrides": overrides }))
+            }
+            (recurrence, _) => {
+                if let Some(recurrence) = recurrence {
+                    let base = remote.event(id, &["start"])?;
+                    let moved = local(&patch["start"]).zip(parse_local(recurrence));
+                    let start = local(&base["start"])
+                        .zip(moved)
+                        .and_then(|(base, (to, from))| {
+                            base.checked_add(to.duration_since(from)).ok()
+                        });
+                    if let Some(start) = start {
+                        patch.insert("start".into(), json!(format_local(start)));
+                    }
+                }
+                if let Some(recurrence) = &details.recurrence {
+                    patch.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+                }
+                remote.update(id, Value::Object(patch))
+            }
+        }
+    }
+
+    fn remove(account: Account, event: String, scope: Scope) -> Result<(), Error> {
+        let remote = Remote::connect(&account)?;
+        match (split(&event), scope) {
+            ((id, Some(recurrence)), Scope::Occurrence) => {
+                let mut overrides = match remote.overrides(id) {
+                    Err(Error::Failed(reason)) if reason == NOT_FOUND => return Ok(()),
+                    found => found?,
+                };
+                overrides.insert(recurrence.to_owned(), json!({ "excluded": true }));
+                remote.update(id, json!({ "recurrenceOverrides": overrides }))
+            }
+            ((id, _), _) => {
+                let mut request = remote.request();
+                let call = request.call(
+                    "CalendarEvent/set",
+                    json!({ "accountId": remote.account, "destroy": [id] }),
+                );
+                let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
+                match result.destroy_refused(id) {
+                    Some(error) if error.kind != "notFound" => Err(refused(error.clone())),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+const NOT_FOUND: &str = "the event is gone";
+
+/// The session and the account that holds the calendars.
+struct Remote {
+    session: Session,
+    account: String,
+}
+
+impl Remote {
+    fn connect(account: &Account) -> Result<Self, Error> {
+        let session = crate::session(account)?;
+        let calendars = session.primary_accounts.get(CALENDARS).cloned();
+        Ok(Self {
+            account: calendars.unwrap_or_else(|| account.remote_id.clone()),
+            session,
+        })
+    }
+
+    fn request(&self) -> Request {
+        let mut request = Request::new();
+        request.using(CALENDARS);
+        request
+    }
+
+    fn send(&self, request: &Request) -> Result<Response, Error> {
+        let body = crate::send(
+            http::Method::Post,
+            &self.session.api_url,
+            Some(request.to_json()),
+        )?;
+        Response::parse(&body).map_err(failed)
+    }
+
+    fn event(&self, id: &str, properties: &[&str]) -> Result<Value, Error> {
+        let mut request = self.request();
+        let call = request.call(
+            "CalendarEvent/get",
+            json!({ "accountId": self.account, "ids": [id], "properties": properties }),
+        );
+        let found: GetResponse<Value> = self.send(&request)?.get(&call).map_err(failed)?;
+        found
+            .list
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Failed(NOT_FOUND.to_owned()))
+    }
+
+    /// The series' overrides, written back whole: a patch into a missing map fails.
+    fn overrides(&self, id: &str) -> Result<Map<String, Value>, Error> {
+        let event = self.event(id, &["recurrenceOverrides"])?;
+        Ok(event["recurrenceOverrides"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn update(&self, id: &str, patch: Value) -> Result<(), Error> {
+        let mut request = self.request();
+        let call = request.call(
+            "CalendarEvent/set",
+            json!({ "accountId": self.account, "update": { id: patch } }),
+        );
+        let result: SetResponse = self.send(&request)?.get(&call).map_err(failed)?;
+        match result.refused(id) {
+            Some(error) => Err(refused(error.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Calendar {
+    id: String,
+    name: String,
+    color: Option<String>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    my_rights: Rights,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Rights {
+    #[serde(default)]
+    may_write_own: bool,
+    #[serde(default)]
+    may_write_all: bool,
+}
+
+impl Calendar {
+    fn into_wit(self) -> cal::Calendar {
+        cal::Calendar {
+            id: self.id,
+            name: self.name,
+            color: self.color,
+            is_default: self.is_default,
+            read_only: !(self.my_rights.may_write_own || self.my_rights.may_write_all),
+        }
+    }
+}
+
+/// The event properties the provider reads, of a series or of one occurrence.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Fields {
+    calendar_ids: Map<String, Value>,
+    title: Option<String>,
+    description: Option<String>,
+    location: Option<String>,
+    locations: Option<Map<String, Value>>,
+    start: Option<String>,
+    time_zone: Option<String>,
+    duration: Option<String>,
+    show_without_time: Option<bool>,
+    free_busy_status: Option<String>,
+}
+
+/// The occurrences of one event within `window`, overrides applied.
+fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
+    let Some(id) = event["id"].as_str() else {
+        return Vec::new();
+    };
+    let rules = event["recurrenceRules"]
+        .as_array()
+        .filter(|r| !r.is_empty());
+    let Some(rules) = rules else {
+        return to_event(event, id.to_owned(), None)
+            .filter(|e| overlaps(e, window))
+            .into_iter()
+            .collect();
+    };
+    let overrides = event["recurrenceOverrides"].as_object();
+    let mut starts = expand(event, rules, window);
+    starts.extend(
+        overrides
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, _)| parse_local(k)),
+    );
+    starts
+        .into_iter()
+        .filter_map(|start| {
+            let recurrence = format_local(start);
+            let mut occurrence = event.clone();
+            occurrence["start"] = json!(recurrence);
+            if let Some(patch) = overrides.and_then(|o| o.get(&recurrence)) {
+                if patch["excluded"] == json!(true) {
+                    return None;
+                }
+                for (key, value) in patch.as_object().into_iter().flatten() {
+                    // ponytail: nested patch paths (`locations/1/name`) are skipped.
+                    if !key.contains('/') {
+                        occurrence[key] = value.clone();
+                    }
+                }
+            }
+            to_event(
+                &occurrence,
+                format!("{id}/{recurrence}"),
+                Some(id.to_owned()),
+            )
+        })
+        .filter(|e| overlaps(e, window))
+        .collect()
+}
+
+/// The local start times the rules produce from shortly before the window to its end.
+fn expand(event: &Value, rules: &[Value], window: &cal::Span) -> BTreeSet<DateTime> {
+    let fields: Fields = serde_json::from_value(event.clone()).unwrap_or_default();
+    let Some(start) = fields.start.as_deref().and_then(parse_local) else {
+        return BTreeSet::new();
+    };
+    let mut lines = vec![format!(
+        "DTSTART;TZID={}:{}",
+        zone_name(&fields),
+        start.strftime("%Y%m%dT%H%M%S")
+    )];
+    for rule in rules {
+        // The parser is strict: no null members, and `@type` present.
+        let mut rule = rule.clone();
+        if let Some(members) = rule.as_object_mut() {
+            members.retain(|_, v| !v.is_null());
+            members.insert("@type".into(), json!("RecurrenceRule"));
+            for day in members
+                .get_mut("byDay")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                day["@type"] = json!("NDay");
+            }
+        }
+        match from_jscal(&rule.to_string()) {
+            Ok(rrule) => lines.push(format!("RRULE:{rrule}")),
+            Err(_) => return BTreeSet::from([start]),
+        }
+    }
+    let options = Options::default()
+        .with_compat(Compat::rfc8984())
+        .with_multiple_rrules(MultipleRrules::Union);
+    let Ok(set) = RecurrenceSet::parse_with(&lines.join("\n"), &options) else {
+        return BTreeSet::from([start]);
+    };
+    // Starts this far back still reach into the window.
+    let length = span(&fields).map_or(0, |s| {
+        s.get_weeks() as i64 * 7 * 86_400 + s.get_days() as i64 * 86_400 + 86_400
+    });
+    let found = set.between_keys(window.start / 1000 - length, window.end / 1000);
+    found
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|occurrence| match occurrence {
+            Occurrence::Zoned(zoned) => Some(zoned.datetime()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One occurrence in the core's terms, or `None` for an event without a usable start.
+fn to_event(event: &Value, id: String, series: Option<String>) -> Option<cal::Event> {
+    let fields: Fields = serde_json::from_value(event.clone()).ok()?;
+    let start = parse_local(fields.start.as_deref()?)?;
+    let length = span(&fields)?;
+    let all_day = fields.show_without_time.unwrap_or(false);
+    let time = if all_day {
+        let days = (length.get_weeks() * 7 + length.get_days()).max(1);
+        let end = start.date().checked_add(Span::new().days(days)).ok()?;
+        cal::Time::AllDay(cal::Days {
+            start: start.date().to_string(),
+            end: end.to_string(),
+        })
+    } else {
+        // Days in a duration are calendar days, the rest exact time (RFC 8984).
+        let begin = zoned(start, &fields)?;
+        let end = begin.checked_add(length).ok()?;
+        cal::Time::Timed(cal::Span {
+            start: begin.timestamp().as_millisecond(),
+            end: end.timestamp().as_millisecond(),
+        })
+    };
+    let location = fields.location.or_else(|| {
+        fields
+            .locations?
+            .values()
+            .find_map(|l| l["name"].as_str().map(str::to_owned))
+    });
+    Some(cal::Event {
+        id,
+        calendar: fields
+            .calendar_ids
+            .into_iter()
+            .find(|(_, on)| *on == json!(true))
+            .map(|(id, _)| id)?,
+        series,
+        title: fields.title.unwrap_or_default(),
+        location: location.unwrap_or_default(),
+        description: fields.description.unwrap_or_default(),
+        time,
+        time_zone: fields.time_zone.filter(|_| !all_day),
+        busy: fields.free_busy_status.as_deref() != Some("free"),
+    })
+}
+
+fn overlaps(event: &cal::Event, window: &cal::Span) -> bool {
+    let midnight = |date: &str| {
+        let date = date.parse::<Date>().ok()?;
+        let zoned = date.to_zoned_datetime(TimeZone::UTC).ok()?;
+        Some(zoned.timestamp().as_millisecond())
+    };
+    let (start, end) = match &event.time {
+        cal::Time::Timed(span) => (Some(span.start), Some(span.end)),
+        cal::Time::AllDay(days) => (midnight(&days.start), midnight(&days.end)),
+    };
+    start
+        .zip(end)
+        .is_some_and(|(s, e)| s < window.end && e > window.start)
+}
+
+/// The JSCalendar properties for `details`, for a new event or a patch.
+fn fields(details: &Details) -> Map<String, Value> {
+    let (start, length, all_day, time_zone) = match &details.time {
+        cal::Time::AllDay(days) => {
+            let date = |d: &str| d.parse::<Date>().ok();
+            let n = date(&days.start)
+                .zip(date(&days.end))
+                .and_then(|(s, e)| s.until(e).ok())
+                .map_or(1, |span| span.get_days().max(1));
+            (
+                format!("{}T00:00:00", days.start),
+                format!("P{n}D"),
+                true,
+                Value::Null,
+            )
+        }
+        cal::Time::Timed(span) => {
+            let name = details
+                .time_zone
+                .as_deref()
+                .filter(|name| TimeZone::get(name).is_ok())
+                .unwrap_or("UTC");
+            let start = Timestamp::from_millisecond(span.start)
+                .ok()
+                .zip(TimeZone::get(name).ok())
+                .map(|(at, tz)| format_local(at.to_zoned_datetime(tz).datetime()))
+                .unwrap_or_default();
+            let seconds = (span.end - span.start).max(0) / 1000;
+            (start, format!("PT{seconds}S"), false, json!(name))
+        }
+    };
+    let locations = if details.location.is_empty() {
+        Value::Null
+    } else {
+        json!({ "1": { "@type": "Location", "name": details.location } })
+    };
+    let Value::Object(fields) = json!({
+        "calendarIds": { details.calendar.as_str(): true },
+        "title": details.title,
+        "description": details.description,
+        "locations": locations,
+        "start": start,
+        "duration": length,
+        "showWithoutTime": all_day,
+        "timeZone": time_zone,
+        "freeBusyStatus": if details.busy { "busy" } else { "free" },
+    }) else {
+        unreachable!("a JSON object literal")
+    };
+    fields
+}
+
+fn rule(recurrence: &cal::Recurrence) -> Value {
+    let frequency = match recurrence.frequency {
+        cal::Frequency::Daily => "daily",
+        cal::Frequency::Weekly => "weekly",
+        cal::Frequency::Monthly => "monthly",
+        cal::Frequency::Yearly => "yearly",
+    };
+    json!({
+        "@type": "RecurrenceRule",
+        "frequency": frequency,
+        "interval": recurrence.interval.max(1),
+        "count": recurrence.count,
+        "until": recurrence.until.as_ref().map(|d| format!("{d}T23:59:59")),
+    })
+}
+
+/// The series ID and, for an occurrence, its recurrence ID.
+fn split(event: &str) -> (&str, Option<&str>) {
+    match event.split_once('/') {
+        Some((id, recurrence)) => (id, Some(recurrence)),
+        None => (event, None),
+    }
+}
+
+/// The event's zone; floating times are read as UTC.
+fn zone_name(fields: &Fields) -> &str {
+    fields
+        .time_zone
+        .as_deref()
+        .filter(|name| TimeZone::get(name).is_ok())
+        .unwrap_or("UTC")
+}
+
+/// A local time in the event's zone; one skipped by a DST change moves on by the gap.
+fn zoned(local: DateTime, fields: &Fields) -> Option<ZonedDateTime> {
+    let tz = TimeZone::get(zone_name(fields)).ok()?;
+    local.to_zoned_datetime(tz).ok()
+}
+
+/// The event's duration, `PT0S` when it has none.
+fn span(fields: &Fields) -> Option<Span> {
+    fields.duration.as_deref().unwrap_or("PT0S").parse().ok()
+}
+
+fn parse_local(text: &str) -> Option<DateTime> {
+    text.parse().ok()
+}
+
+fn format_local(local: DateTime) -> String {
+    local.strftime(LOCAL).to_string()
+}
+
+fn local(value: &Value) -> Option<DateTime> {
+    value.as_str().and_then(parse_local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(utc: &str) -> i64 {
+        let local = parse_local(utc).unwrap();
+        local
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond()
+    }
+
+    fn window() -> cal::Span {
+        cal::Span {
+            start: ms("2026-12-01T00:00:00"),
+            end: ms("2027-01-31T00:00:00"),
+        }
+    }
+
+    #[test]
+    fn expands_a_series_with_its_overrides() {
+        let event = json!({
+            "id": "c", "calendarIds": { "b": true }, "title": "Standup",
+            "start": "2026-12-14T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT15M",
+            "recurrenceRules": [{ "frequency": "weekly", "count": 4 }],
+            "recurrenceOverrides": {
+                "2026-12-21T10:00:00": { "excluded": true },
+                "2026-12-28T10:00:00": { "title": "Retro", "start": "2026-12-28T11:00:00" }
+            }
+        });
+
+        let found = occurrences(&event, &window());
+
+        let ids: Vec<_> = found.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "c/2026-12-14T10:00:00",
+                "c/2026-12-28T10:00:00",
+                "c/2027-01-04T10:00:00"
+            ]
+        );
+        assert_eq!(found[1].title, "Retro");
+        let cal::Time::Timed(span) = &found[1].time else {
+            panic!("timed")
+        };
+        // 11:00 in Berlin in winter is 10:00 UTC; 15 minutes long.
+        assert_eq!(span.start, ms("2026-12-28T10:00:00"));
+        assert_eq!(span.end - span.start, 15 * 60 * 1000);
+        assert_eq!(found[0].series.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn keeps_local_time_across_daylight_saving() {
+        let event = json!({
+            "id": "w", "calendarIds": { "b": true }, "start": "2027-03-22T09:00:00",
+            "timeZone": "Europe/Berlin", "duration": "PT1H",
+            "recurrenceRules": [{ "frequency": "weekly", "byDay": [{ "day": "mo" }], "until": "2027-04-05T23:59:59" }]
+        });
+        let window = cal::Span {
+            start: ms("2027-03-01T00:00:00"),
+            end: ms("2027-05-01T00:00:00"),
+        };
+
+        let starts: Vec<i64> = occurrences(&event, &window)
+            .iter()
+            .map(|e| match &e.time {
+                cal::Time::Timed(s) => s.start,
+                _ => 0,
+            })
+            .collect();
+
+        // 09:00 Berlin is 08:00 UTC before 28 March and 07:00 UTC after.
+        assert_eq!(
+            starts,
+            [
+                ms("2027-03-22T08:00:00"),
+                ms("2027-03-29T07:00:00"),
+                ms("2027-04-05T07:00:00")
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_all_day_events_and_drops_those_outside_the_window() {
+        let holiday = json!({
+            "id": "d", "calendarIds": { "b": true }, "title": "Holiday",
+            "start": "2026-12-24T00:00:00", "showWithoutTime": true, "duration": "P3D",
+            "freeBusyStatus": "free", "locations": { "1": { "name": "Home" } }
+        });
+        let old = json!({ "id": "o", "calendarIds": { "b": true }, "start": "2020-01-01T09:00:00", "duration": "PT1H" });
+
+        let found = occurrences(&holiday, &window());
+
+        assert!(
+            matches!(&found[0].time, cal::Time::AllDay(d) if d.start == "2026-12-24" && d.end == "2026-12-27")
+        );
+        assert!(!found[0].busy);
+        assert_eq!(found[0].location, "Home");
+        assert!(occurrences(&old, &window()).is_empty());
+    }
+
+    #[test]
+    fn writes_details_in_the_event_zone() {
+        let details = Details {
+            calendar: "b".into(),
+            title: "Lunch".into(),
+            location: String::new(),
+            description: String::new(),
+            time: cal::Time::Timed(cal::Span {
+                start: ms("2026-12-16T11:00:00"),
+                end: ms("2026-12-16T12:30:00"),
+            }),
+            time_zone: Some("Europe/Berlin".into()),
+            busy: true,
+            recurrence: None,
+        };
+
+        let fields = fields(&details);
+
+        assert_eq!(fields["start"], "2026-12-16T12:00:00");
+        assert_eq!(fields["duration"], "PT5400S");
+        assert_eq!(fields["timeZone"], "Europe/Berlin");
+    }
+}

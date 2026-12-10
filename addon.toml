@@ -1,0 +1,8 @@
+id       = "dockpost.jmap"
+version  = "0.1.0"
+provides = ["mail.store", "calendar.store", "tasks.store"]
+network  = []
+
+[contributes.account]
+discovery = ["jmap"]
+sign-in   = ["browser", "password"]

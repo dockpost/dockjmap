@@ -1,0 +1,656 @@
+//! The built-in JMAP provider. It compiles to a WebAssembly component
+//! (`wasm32-wasip2`) that the core runs in its add-on host, and reaches the
+//! server only through the core's `http` interface.
+
+use std::collections::HashMap;
+
+use dockpost_jmap::{
+    CallId, ChangesResponse, Draft, EmailAddress, EmailBody, EmailQuery, EmailSummary, EmailUpdate,
+    GetResponse, Identity, Mailbox, QueryResponse, ReplyHeaders, Request, Response, Sent, Session,
+    SetResponse,
+};
+use dockpost_model::{self as model, AccountId};
+use serde::Deserialize;
+
+wit_bindgen::generate!({ world: "groupware-provider", path: "../../wit" });
+
+mod calendar;
+mod tasks;
+
+use dockpost::provider::http;
+use exports::dockpost::provider::account::{self, SignedIn};
+use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
+
+/// The newest emails fetched on the first sync; older ones are loaded on demand.
+const INITIAL_EMAILS: u64 = 500;
+
+struct Jmap;
+
+/// Redirects followed to the session, all on the origin signed in at.
+const MAX_REDIRECTS: usize = 5;
+
+impl account::Guest for Jmap {
+    /// Fetches the session, following redirects on its origin. An account without mail
+    /// offers nothing, which the core turns down.
+    fn sign_in(server: String) -> Result<SignedIn, account::Error> {
+        let invalid = || account::Error::Failed(format!("{server} is not a URL"));
+        let mut url = url::Url::parse(&server).map_err(|_| invalid())?;
+        if url.path() == "/" {
+            url.set_path("/.well-known/jmap");
+        }
+        for _ in 0..=MAX_REDIRECTS {
+            let request = http::Request {
+                method: http::Method::Get,
+                url: url.to_string(),
+                headers: Vec::new(),
+                body: None,
+            };
+            let response = http::send(&request).map_err(|error| match error {
+                http::Error::NotPermitted(reason) => account::Error::NotPermitted(reason),
+                http::Error::Failed(reason) => account::Error::Unreachable(reason),
+            })?;
+            match response.status {
+                200 => return signed_in(&response.body, url.as_str()),
+                301 | 302 | 303 | 307 | 308 => {
+                    let next = (response.headers.iter())
+                        .find(|(name, _)| name == "location")
+                        .and_then(|(_, location)| url.join(location).ok())
+                        .ok_or(account::Error::Failed("a redirect without a target".into()))?;
+                    if next.origin() != url.origin() {
+                        return Err(account::Error::Redirected(next.to_string()));
+                    }
+                    url = next;
+                }
+                401 | 403 => return Err(account::Error::Unauthorized),
+                status @ (429 | 500..) => {
+                    return Err(account::Error::Unreachable(format!(
+                        "the server answered HTTP {status}"
+                    )));
+                }
+                status => {
+                    return Err(account::Error::Failed(format!(
+                        "the server answered HTTP {status}"
+                    )));
+                }
+            }
+        }
+        Err(account::Error::Failed(
+            "the server redirected too many times".into(),
+        ))
+    }
+}
+
+fn signed_in(body: &str, server: &str) -> Result<SignedIn, account::Error> {
+    let session = Session::parse(body).map_err(|e| account::Error::Failed(e.to_string()))?;
+    // Some servers answer rejected credentials with an anonymous session.
+    if session.username.is_empty() {
+        return Err(account::Error::Unauthorized);
+    }
+    let mail = session.mail_account();
+    Ok(SignedIn {
+        remote_id: mail
+            .as_ref()
+            .map(|m| m.remote_id.clone())
+            .unwrap_or_default(),
+        name: mail
+            .as_ref()
+            .map_or_else(|| session.username.clone(), |m| m.name.clone()),
+        server: server.to_owned(),
+        contracts: mail.map(|m| m.contracts).unwrap_or_default(),
+    })
+    .map(|mut signed_in| {
+        let offers_tasks = signed_in.contracts.iter().any(|c| c == "tasks.store");
+        if !signed_in.contracts.is_empty() && !offers_tasks && tasks::served(server) {
+            signed_in.contracts.push("tasks.store".to_owned());
+        }
+        signed_in
+    })
+}
+
+impl store::Guest for Jmap {
+    fn sync(account: Account, states: States) -> Result<Changes, Error> {
+        let session = session(&account)?;
+        let remote = account.remote_id.as_str();
+        let mut request = Request::new();
+        let mailbox_calls = plan_mailboxes(&mut request, remote, states.mailboxes.as_deref());
+        let email_calls = plan_emails(&mut request, remote, states.emails.as_deref());
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let response = Response::parse(&body).map_err(failed)?;
+
+        let mut changes = Changes {
+            mailboxes_complete: false,
+            mailboxes: Vec::new(),
+            removed_mailboxes: Vec::new(),
+            emails_reset: false,
+            emails: Vec::new(),
+            removed_emails: Vec::new(),
+            states,
+            more: false,
+        };
+        apply_mailboxes(&response, mailbox_calls, &mut changes)?;
+        apply_emails(&response, email_calls, &mut changes)?;
+        Ok(changes)
+    }
+
+    fn body(account: Account, email: String) -> Result<Option<store::MessageBody>, Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        let call = request.email_get_body(&account.remote_id, &email);
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<EmailBody> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        Ok(result
+            .list
+            .into_iter()
+            .next()
+            .map(|body| store::MessageBody {
+                html: body.html(),
+                text: body.text(),
+            }))
+    }
+
+    fn update(account: Account, email: String, update: store::EmailUpdate) -> Result<(), Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        let update = EmailUpdate {
+            mailboxes: update.mailboxes,
+            seen: update.seen,
+            flagged: update.flagged,
+        };
+        let call = request.email_set_update(&account.remote_id, &email, &update);
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: SetResponse = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        match result.refused(&email) {
+            Some(error) => Err(Error::Failed(format!(
+                "the server refused the change ({}): {}",
+                error.kind,
+                error.description.as_deref().unwrap_or("no reason given")
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn save_draft(account: Account, message: store::Outgoing) -> Result<String, Error> {
+        let context = Context::load(&account, &message)?;
+        let mut request = Request::new();
+        let email = context.draft(&message).to_email(&context.drafts);
+        let call = request.email_create(&account.remote_id, Some(email), &replaced(&message));
+        let result: SetResponse = context.call(request, &call)?;
+        // A replaced draft that is gone was changed elsewhere: both versions stay.
+        result.created_id("new").map_err(refused)
+    }
+
+    fn submit(account: Account, message: store::Outgoing) -> Result<(), Error> {
+        let context = Context::load(&account, &message)?;
+        let remote = account.remote_id.as_str();
+        let mut request = Request::new();
+        let (_, find) = request.email_find_message_id(remote, &message.message_id);
+        let found: GetResponse<Sent> = context.call(request, &find)?;
+        if let Some(earlier) = found.list.first() {
+            // An earlier attempt got further than its answer did.
+            if !earlier.is_draft() {
+                return Ok(());
+            }
+            let mut request = Request::new();
+            let query = request.email_submission_query(remote, &earlier.id);
+            let submissions: QueryResponse = context.call(request, &query)?;
+            if !submissions.ids.is_empty() {
+                return Ok(());
+            }
+            return context.send(&earlier.id, None, &[]);
+        }
+        let email = context.draft(&message).to_email(&context.drafts);
+        context.send("#new", Some(email), &replaced(&message))
+    }
+
+    fn remove(account: Account, email: String) -> Result<(), Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        let call = request.email_create(&account.remote_id, None, std::slice::from_ref(&email));
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: SetResponse = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        match result.destroy_refused(&email) {
+            Some(error) => Err(refused(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn push_url(account: Account) -> Result<Option<String>, Error> {
+        Ok(event_source_url(&session(&account)?))
+    }
+
+    fn is_change(account: Account, event: String, data: String) -> bool {
+        event == "state" && touches(&data, &account.remote_id)
+    }
+}
+
+export!(Jmap);
+
+enum Calls {
+    Full(CallId),
+    Changes {
+        changes: CallId,
+        created: CallId,
+        updated: CallId,
+    },
+}
+
+fn plan_mailboxes(request: &mut Request, account: &str, state: Option<&str>) -> Calls {
+    let Some(state) = state else {
+        return Calls::Full(request.mailbox_get(account));
+    };
+    let changes = request.mailbox_changes(account, state);
+    let created =
+        request.mailbox_get_by_reference(account, changes.reference("Mailbox/changes", "/created"));
+    let updated =
+        request.mailbox_get_by_reference(account, changes.reference("Mailbox/changes", "/updated"));
+    Calls::Changes {
+        changes,
+        created,
+        updated,
+    }
+}
+
+fn plan_emails(request: &mut Request, account: &str, state: Option<&str>) -> Calls {
+    let Some(state) = state else {
+        let query = EmailQuery {
+            limit: INITIAL_EMAILS,
+            ..EmailQuery::default()
+        };
+        let query = request.email_query(account, &query);
+        return Calls::Full(
+            request.email_get_summaries(account, query.reference("Email/query", "/ids")),
+        );
+    };
+    let changes = request.email_changes(account, state);
+    let created =
+        request.email_get_summaries(account, changes.reference("Email/changes", "/created"));
+    let updated =
+        request.email_get_summaries(account, changes.reference("Email/changes", "/updated"));
+    Calls::Changes {
+        changes,
+        created,
+        updated,
+    }
+}
+
+fn apply_mailboxes(response: &Response, calls: Calls, out: &mut Changes) -> Result<(), Error> {
+    match calls {
+        Calls::Full(get) => {
+            let result: GetResponse<dockpost_jmap::Mailbox> = response.get(&get).map_err(failed)?;
+            out.mailboxes_complete = true;
+            out.mailboxes = result.list.into_iter().map(mailbox).collect();
+            out.states.mailboxes = Some(result.state);
+        }
+        Calls::Changes {
+            changes,
+            created,
+            updated,
+        } => {
+            let Some(changes) = changes_or_reset(response, &changes)? else {
+                out.states.mailboxes = None;
+                out.more = true;
+                return Ok(());
+            };
+            for call in [created, updated] {
+                let result: GetResponse<dockpost_jmap::Mailbox> =
+                    response.get(&call).map_err(failed)?;
+                out.mailboxes.extend(result.list.into_iter().map(mailbox));
+            }
+            out.removed_mailboxes = changes.destroyed;
+            out.states.mailboxes = Some(changes.new_state);
+            out.more |= changes.has_more_changes;
+        }
+    }
+    Ok(())
+}
+
+fn apply_emails(response: &Response, calls: Calls, out: &mut Changes) -> Result<(), Error> {
+    match calls {
+        Calls::Full(get) => {
+            let result: GetResponse<EmailSummary> = response.get(&get).map_err(failed)?;
+            out.emails = result.list.into_iter().map(email).collect();
+            out.states.emails = Some(result.state);
+        }
+        Calls::Changes {
+            changes,
+            created,
+            updated,
+        } => {
+            let Some(changes) = changes_or_reset(response, &changes)? else {
+                out.emails_reset = true;
+                out.states.emails = None;
+                out.more = true;
+                return Ok(());
+            };
+            for call in [created, updated] {
+                let result: GetResponse<EmailSummary> = response.get(&call).map_err(failed)?;
+                out.emails.extend(result.list.into_iter().map(email));
+            }
+            out.removed_emails = changes.destroyed;
+            out.states.emails = Some(changes.new_state);
+            out.more |= changes.has_more_changes;
+        }
+    }
+    Ok(())
+}
+
+/// The changes, or `None` when the server can no longer compute them from our state.
+fn changes_or_reset(response: &Response, call: &CallId) -> Result<Option<ChangesResponse>, Error> {
+    match response.get(call) {
+        Ok(changes) => Ok(Some(changes)),
+        Err(dockpost_jmap::Error::Method { kind, .. }) if kind == "cannotCalculateChanges" => {
+            Ok(None)
+        }
+        Err(error) => Err(failed(error)),
+    }
+}
+
+fn session(account: &Account) -> Result<Session, Error> {
+    let body = send(http::Method::Get, &account.server, None)?;
+    let session = Session::parse(&body).map_err(failed)?;
+    // Some servers answer rejected credentials with an anonymous session.
+    if session.username.is_empty() {
+        return Err(Error::Unauthorized);
+    }
+    Ok(session)
+}
+
+fn send(method: http::Method, url: &str, body: Option<String>) -> Result<String, Error> {
+    let request = http::Request {
+        method,
+        url: url.to_owned(),
+        headers: Vec::new(),
+        body,
+    };
+    let response = http::send(&request).map_err(|error| match error {
+        http::Error::NotPermitted(url) => Error::NotPermitted(url),
+        http::Error::Failed(reason) => Error::Unreachable(reason),
+    })?;
+    match response.status {
+        200 => Ok(response.body),
+        401 | 403 => Err(Error::Unauthorized),
+        429 | 500.. => Err(Error::Unreachable(format!(
+            "the server answered HTTP {}",
+            response.status
+        ))),
+        status => Err(Error::Failed(format!("the server answered HTTP {status}"))),
+    }
+}
+
+/// What sending and saving drafts need: where drafts and sent mail go, and who sends.
+struct Context {
+    account: Account,
+    session: Session,
+    drafts: String,
+    sent: String,
+    identity: Identity,
+    reply: Option<ReplyHeaders>,
+}
+
+impl Context {
+    fn load(account: &Account, message: &store::Outgoing) -> Result<Self, Error> {
+        let session = session(account)?;
+        let remote = account.remote_id.as_str();
+        let mut request = Request::new();
+        let mailboxes = request.mailbox_get(remote);
+        let identities = request.identity_get(remote);
+        let reply = message
+            .reply_to_email
+            .as_deref()
+            .map(|id| request.email_get_reply_headers(remote, id));
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let response = Response::parse(&body).map_err(failed)?;
+        let mailboxes: GetResponse<Mailbox> = response.get(&mailboxes).map_err(failed)?;
+        let role = |role: &str| {
+            mailboxes
+                .list
+                .iter()
+                .find(|m| m.role.as_deref() == Some(role))
+                .map(|m| m.id.clone())
+                .ok_or_else(|| Error::Failed(format!("the account has no {role} folder")))
+        };
+        let identities: GetResponse<Identity> = response.get(&identities).map_err(failed)?;
+        let from = message.from.as_ref().map(|a| a.email.to_lowercase());
+        let identity = identities
+            .list
+            .iter()
+            .find(|i| {
+                from.as_deref()
+                    .is_none_or(|from| i.email.to_lowercase() == from)
+            })
+            .cloned()
+            .ok_or_else(|| Error::Failed("the account has no identity to send as".to_owned()))?;
+        let reply = match reply {
+            Some(call) => {
+                let found: GetResponse<ReplyHeaders> = response.get(&call).map_err(failed)?;
+                found.list.into_iter().next()
+            }
+            None => None,
+        };
+        Ok(Self {
+            account: account.clone(),
+            drafts: role("drafts")?,
+            sent: role("sent")?,
+            session,
+            identity,
+            reply,
+        })
+    }
+
+    fn draft(&self, message: &store::Outgoing) -> Draft {
+        let list = |addresses: &[store::Address]| {
+            addresses
+                .iter()
+                .map(|a| EmailAddress {
+                    name: a.name.clone(),
+                    email: a.email.clone(),
+                })
+                .collect()
+        };
+        let (in_reply_to, references) = self
+            .reply
+            .as_ref()
+            .map(|r| r.for_reply())
+            .unwrap_or_default();
+        let name = Some(self.identity.name.clone()).filter(|n| !n.is_empty());
+        Draft {
+            message_id: message.message_id.clone(),
+            from: vec![EmailAddress {
+                name,
+                email: self.identity.email.clone(),
+            }],
+            to: list(&message.to),
+            cc: list(&message.cc),
+            bcc: list(&message.bcc),
+            subject: message.subject.clone(),
+            text: message.text.clone(),
+            in_reply_to,
+            references,
+        }
+    }
+
+    fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        request: Request,
+        call: &CallId,
+    ) -> Result<T, Error> {
+        let body = send(
+            http::Method::Post,
+            &self.session.api_url,
+            Some(request.to_json()),
+        )?;
+        Response::parse(&body)
+            .and_then(|r| r.get(call))
+            .map_err(failed)
+    }
+
+    /// Creates `email` if given (as `#new`), submits `email_id` and destroys `destroy`.
+    fn send(
+        &self,
+        email_id: &str,
+        email: Option<serde_json::Value>,
+        destroy: &[String],
+    ) -> Result<(), Error> {
+        let remote = self.account.remote_id.as_str();
+        let mut request = Request::new();
+        let create = request.email_create(remote, email.clone(), destroy);
+        let submit = request.email_submit(
+            remote,
+            &self.identity.id,
+            email_id,
+            &self.drafts,
+            &self.sent,
+        );
+        let body = send(
+            http::Method::Post,
+            &self.session.api_url,
+            Some(request.to_json()),
+        )?;
+        let response = Response::parse(&body).map_err(failed)?;
+        if email.is_some() {
+            let created: SetResponse = response.get(&create).map_err(failed)?;
+            created.created_id("new").map_err(refused)?;
+        }
+        let submitted: SetResponse = response.get(&submit).map_err(failed)?;
+        submitted.created_id("send").map(drop).map_err(refused)
+    }
+}
+
+/// The server draft a message replaces, as a list for `Email/set`'s `destroy`.
+fn replaced(message: &store::Outgoing) -> Vec<String> {
+    message.draft.iter().cloned().collect()
+}
+
+fn refused(error: dockpost_jmap::SetError) -> Error {
+    Error::Failed(format!(
+        "the server refused ({}): {}",
+        error.kind,
+        error.description.as_deref().unwrap_or("no reason given")
+    ))
+}
+
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::Failed(format!("unexpected server response: {error}"))
+}
+
+fn event_source_url(session: &Session) -> Option<String> {
+    (!session.event_source_url.is_empty()).then(|| {
+        session
+            .event_source_url
+            .replace("{types}", "Email,Mailbox")
+            .replace("{closeafter}", "no")
+            .replace("{ping}", "60")
+    })
+}
+
+/// Whether a `state` event's data reports a mailbox or email change for the account.
+fn touches(data: &str, remote_id: &str) -> bool {
+    #[derive(Deserialize)]
+    struct StateChange {
+        #[serde(rename = "@type")]
+        kind: String,
+        changed: HashMap<String, HashMap<String, String>>,
+    }
+    serde_json::from_str::<StateChange>(data).is_ok_and(|change| {
+        change.kind == "StateChange"
+            && change
+                .changed
+                .get(remote_id)
+                .is_some_and(|types| types.contains_key("Email") || types.contains_key("Mailbox"))
+    })
+}
+
+// The model mapping lives in `dockpost-jmap`; the account is filled in by the core.
+fn mailbox(mailbox: dockpost_jmap::Mailbox) -> store::Mailbox {
+    let m = mailbox.into_model(&AccountId(String::new()));
+    store::Mailbox {
+        id: m.remote_id,
+        name: m.name,
+        parent: m.parent,
+        role: m.role.map(|role| match role {
+            model::Role::Inbox => store::Role::Inbox,
+            model::Role::Archive => store::Role::Archive,
+            model::Role::Drafts => store::Role::Drafts,
+            model::Role::Sent => store::Role::Sent,
+            model::Role::Junk => store::Role::Junk,
+            model::Role::Trash => store::Role::Trash,
+        }),
+        sort_order: m.sort_order,
+        total: m.total,
+        unread: m.unread,
+    }
+}
+
+fn email(email: EmailSummary) -> store::Email {
+    let e = email.into_model(&AccountId(String::new()));
+    let addresses = |list: Vec<model::Address>| {
+        list.into_iter()
+            .map(|a| store::Address {
+                name: a.name,
+                email: a.email,
+            })
+            .collect()
+    };
+    store::Email {
+        id: e.remote_id,
+        thread: e.thread,
+        mailboxes: e.mailboxes,
+        flags: store::Flags {
+            seen: e.flags.seen,
+            flagged: e.flags.flagged,
+            answered: e.flags.answered,
+            draft: e.flags.draft,
+        },
+        from: addresses(e.from),
+        to: addresses(e.to),
+        subject: e.subject,
+        received_at: e.received_at.as_millisecond(),
+        preview: e.preview,
+        size: e.size,
+        has_attachment: e.has_attachment,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_changes_for_this_account_only() {
+        let change = |account: &str, kind: &str| {
+            format!(r#"{{"@type":"StateChange","changed":{{"{account}":{{"{kind}":"s2"}}}}}}"#)
+        };
+
+        assert!(touches(&change("A13824", "Email"), "A13824"));
+        assert!(touches(&change("A13824", "Mailbox"), "A13824"));
+        assert!(!touches(&change("A13824", "CalendarEvent"), "A13824"));
+        assert!(!touches(&change("other", "Email"), "A13824"));
+        assert!(!touches("not json", "A13824"));
+    }
+}
