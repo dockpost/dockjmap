@@ -1,6 +1,6 @@
 id       = "stillpost.jmap"
 version  = "0.1.0"
-provides = ["mail.store", "calendar.store"]
+provides = ["mail.store", "calendar.store", "tasks.store"]
 network  = []
 
 [contributes.account]

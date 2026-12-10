@@ -12,9 +12,10 @@ use stillpost_jmap::{
 };
 use stillpost_model::{self as model, AccountId};
 
-wit_bindgen::generate!({ world: "mail-and-calendar-provider", path: "../../wit" });
+wit_bindgen::generate!({ world: "groupware-provider", path: "../../wit" });
 
 mod calendar;
+mod tasks;
 
 use exports::stillpost::provider::account::{self, SignedIn};
 use exports::stillpost::provider::mail_store::{self as store, Account, Changes, Error, States};
@@ -96,6 +97,13 @@ fn signed_in(body: &str, server: &str) -> Result<SignedIn, account::Error> {
             .map_or_else(|| session.username.clone(), |m| m.name.clone()),
         server: server.to_owned(),
         contracts: mail.map(|m| m.contracts).unwrap_or_default(),
+    })
+    .map(|mut signed_in| {
+        let offers_tasks = signed_in.contracts.iter().any(|c| c == "tasks.store");
+        if !signed_in.contracts.is_empty() && !offers_tasks && tasks::served(server) {
+            signed_in.contracts.push("tasks.store".to_owned());
+        }
+        signed_in
     })
 }
 
