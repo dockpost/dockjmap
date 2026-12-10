@@ -41,6 +41,7 @@ impl account::Guest for Jmap {
             let request = http::Request {
                 method: http::Method::Get,
                 url: url.to_string(),
+                headers: Vec::new(),
                 body: None,
             };
             let response = http::send(&request).map_err(|error| match error {
@@ -50,9 +51,9 @@ impl account::Guest for Jmap {
             match response.status {
                 200 => return signed_in(&response.body, url.as_str()),
                 301 | 302 | 303 | 307 | 308 => {
-                    let next = response
-                        .location
-                        .and_then(|location| url.join(&location).ok())
+                    let next = (response.headers.iter())
+                        .find(|(name, _)| name == "location")
+                        .and_then(|(_, location)| url.join(location).ok())
                         .ok_or(account::Error::Failed("a redirect without a target".into()))?;
                     if next.origin() != url.origin() {
                         return Err(account::Error::Redirected(next.to_string()));
@@ -373,6 +374,7 @@ fn send(method: http::Method, url: &str, body: Option<String>) -> Result<String,
     let request = http::Request {
         method,
         url: url.to_owned(),
+        headers: Vec::new(),
         body,
     };
     let response = http::send(&request).map_err(|error| match error {
