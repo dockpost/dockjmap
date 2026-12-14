@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 
 use dockpost_jmap::{
-    CallId, ChangesResponse, Draft, EmailAddress, EmailBody, EmailQuery, EmailSummary, EmailUpdate,
-    GetResponse, Identity, Mailbox, QueryResponse, ReplyHeaders, Request, Response, Sent, Session,
-    SetResponse,
+    CallId, ChangesResponse, Draft, EmailAddress, EmailBody, EmailBodyPart, EmailQuery,
+    EmailSummary, EmailUpdate, GetResponse, Identity, Mailbox, QueryResponse, ReplyHeaders,
+    Request, Response, Sent, Session, SetResponse,
 };
 use dockpost_model::{self as model, AccountId};
 use serde::Deserialize;
@@ -16,8 +16,9 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.1.0;
-            export dockpost:provider/mail-html@1.1.0;
+            include dockpost:provider/groupware-provider@1.2.0;
+            export dockpost:provider/mail-html@1.2.0;
+            export dockpost:provider/mail-attachments@1.2.0;
         }
     ",
     path: "wit",
@@ -404,6 +405,75 @@ fn changes_or_reset(response: &Response, call: &CallId) -> Result<Option<Changes
     }
 }
 
+impl exports::dockpost::provider::mail_attachments::Guest for Jmap {
+    fn attachments(
+        account: Account,
+        email: String,
+    ) -> Result<Vec<exports::dockpost::provider::mail_attachments::Attachment>, Error> {
+        #[derive(Deserialize)]
+        struct Attachments {
+            #[serde(default)]
+            attachments: Vec<EmailBodyPart>,
+        }
+        let session = session(&account)?;
+        let mut request = Request::new();
+        request.using(dockpost_jmap::MAIL);
+        let call = request.call(
+            "Email/get",
+            serde_json::json!({
+                "accountId": account.remote_id,
+                "ids": [email],
+                "properties": ["attachments"],
+                "bodyProperties": ["partId", "blobId", "size", "name", "type", "disposition", "cid"],
+            }),
+        );
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<Attachments> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        let parts = result.list.into_iter().flat_map(|e| e.attachments);
+        Ok(parts
+            .filter_map(|part| {
+                let blob = part.blob_id.clone()?;
+                Some(exports::dockpost::provider::mail_attachments::Attachment {
+                    url: download_url(&session.download_url, &account.remote_id, &blob, &part),
+                    id: part.part_id.unwrap_or(blob),
+                    name: part.name,
+                    media_type: part.media_type,
+                    size: part.size,
+                })
+            })
+            .collect())
+    }
+}
+
+/// The session's `downloadUrl` template filled in (RFC 8620, section 2).
+fn download_url(template: &str, account: &str, blob: &str, part: &EmailBodyPart) -> String {
+    let encode = |value: &str| -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    char::from(b).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    template
+        .replace("{accountId}", &encode(account))
+        .replace("{blobId}", &encode(blob))
+        .replace("{type}", &encode(&part.media_type))
+        .replace(
+            "{name}",
+            &encode(part.name.as_deref().unwrap_or("attachment")),
+        )
+}
+
 fn session(account: &Account) -> Result<Session, Error> {
     let body = send(http::Method::Get, &account.server, None)?;
     let session = Session::parse(&body).map_err(failed)?;
@@ -679,6 +749,22 @@ fn email(email: EmailSummary) -> store::Email {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fills_in_the_download_url_template() {
+        let part: EmailBodyPart = serde_json::from_value(serde_json::json!({
+            "partId": "2", "blobId": "b/1", "size": 4, "name": "Q1 report.pdf",
+            "type": "application/pdf", "disposition": "attachment", "cid": null
+        }))
+        .unwrap();
+        let template =
+            "https://jmap.example.com/download/{accountId}/{blobId}/{name}?accept={type}";
+
+        assert_eq!(
+            download_url(template, "A1", "b/1", &part),
+            "https://jmap.example.com/download/A1/b%2F1/Q1%20report.pdf?accept=application%2Fpdf"
+        );
+    }
 
     #[test]
     fn notices_changes_for_this_account_only() {
