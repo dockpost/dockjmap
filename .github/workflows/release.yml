@@ -29,12 +29,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Test and build the component
-        run: |
-          cargo test --locked
-          cargo build --locked --release --target wasm32-wasip2
-          mkdir dist
-          cp addon.toml dist/
-          cp target/wasm32-wasip2/release/dockpost_jmap_provider.wasm dist/component.wasm
+        run: cargo test --locked && scripts/dist.sh
 
       - name: Install dockpost-package
         run: cargo install --locked --git https://github.com/dockpost/dockpost --tag v0.2.0 dockpost-package
