@@ -33,4 +33,61 @@ jobs:
         run: cargo test --locked
 
       - name: Build the component
-        run: cargo build --locked --release --target wasm32-wasip2
+        run: scripts/dist.sh
+
+  integration:
+    name: Integration (Stalwart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Dockpost's core and its tests against a real JMAP server, run with this component.
+      - name: Check out Dockpost
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dockpost/dockpost
+          path: dockpost
+
+      - name: Install the toolchains from rust-toolchain.toml
+        run: rustup toolchain install && (cd dockpost && rustup toolchain install)
+
+      - name: Cache cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            dockpost -> target
+
+      - name: Build the component
+        run: scripts/dist.sh
+
+      - name: Give Dockpost this component in place of the released one
+        run: node dockpost/scripts/build-addons.js
+        env:
+          DOCKPOST_LOCAL_ADDONS: ${{ github.workspace }}/dist
+
+      - name: Start Stalwart with a test account
+        run: dockpost/scripts/stalwart-test-server.sh
+
+      - name: Test against Stalwart
+        working-directory: dockpost
+        run: cargo test --locked -p dockpost-core --test stalwart -- --ignored
+
+      - name: Show Stalwart's log
+        if: failure()
+        run: docker logs dockpost-stalwart
+
+  deny:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check advisories, licences, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          arguments: --locked

@@ -17,18 +17,23 @@ Dockpost offers it in its first-run setup, and under Add-ons → Available add-o
 
 ```sh
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
-cargo build --locked --release --target wasm32-wasip2   # what CI runs
+cargo deny --locked check
+scripts/dist.sh   # builds the component into dist/, next to addon.toml
 ```
-
-The component lands in `target/wasm32-wasip2/release/dockpost_jmap_provider.wasm`.
 `wit/provider.wit` is a copy of the contract in Dockpost's
 [`wit/`](https://github.com/dockpost/dockpost/tree/main/wit); take a new version of it from
 there when Dockpost changes it.
 
 A released Dockpost installs a `dockpost.*` add-on only when it is signed with the project
-key, so a package built here does not install there; Dockpost's development builds and
-integration tests run this provider instead (see the Development section of Dockpost's
-README).
+key, so a package built here does not install there. Dockpost's development builds and
+tests take it instead, from a checkout of Dockpost next to this one:
+
+```sh
+DOCKPOST_LOCAL_ADDONS=../dockjmap/dist npm run tauri dev   # in ../dockpost
+```
+
+CI runs Dockpost's integration tests against Stalwart with the component built here the
+same way, from Dockpost's `main` (job `Integration (Stalwart)`).
 
 ## Releasing
 
