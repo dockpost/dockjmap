@@ -12,7 +12,18 @@ use dockpost_jmap::{
 use dockpost_model::{self as model, AccountId};
 use serde::Deserialize;
 
-wit_bindgen::generate!({ world: "groupware-provider", path: "wit" });
+wit_bindgen::generate!({
+    inline: "
+        package dockpost:jmap;
+        world jmap {
+            include dockpost:provider/groupware-provider@1.1.0;
+            export dockpost:provider/mail-html@1.1.0;
+        }
+    ",
+    path: "wit",
+    world: "dockpost:jmap/jmap",
+    generate_all,
+});
 
 mod calendar;
 mod tasks;
@@ -186,36 +197,11 @@ impl store::Guest for Jmap {
     }
 
     fn save_draft(account: Account, message: store::Outgoing) -> Result<String, Error> {
-        let context = Context::load(&account, &message)?;
-        let mut request = Request::new();
-        let email = context.draft(&message).to_email(&context.drafts);
-        let call = request.email_create(&account.remote_id, Some(email), &replaced(&message));
-        let result: SetResponse = context.call(request, &call)?;
-        // A replaced draft that is gone was changed elsewhere: both versions stay.
-        result.created_id("new").map_err(refused)
+        save_draft(&account, &message, None)
     }
 
     fn submit(account: Account, message: store::Outgoing) -> Result<(), Error> {
-        let context = Context::load(&account, &message)?;
-        let remote = account.remote_id.as_str();
-        let mut request = Request::new();
-        let (_, find) = request.email_find_message_id(remote, &message.message_id);
-        let found: GetResponse<Sent> = context.call(request, &find)?;
-        if let Some(earlier) = found.list.first() {
-            // An earlier attempt got further than its answer did.
-            if !earlier.is_draft() {
-                return Ok(());
-            }
-            let mut request = Request::new();
-            let query = request.email_submission_query(remote, &earlier.id);
-            let submissions: QueryResponse = context.call(request, &query)?;
-            if !submissions.ids.is_empty() {
-                return Ok(());
-            }
-            return context.send(&earlier.id, None, &[]);
-        }
-        let email = context.draft(&message).to_email(&context.drafts);
-        context.send("#new", Some(email), &replaced(&message))
+        submit(&account, &message, None)
     }
 
     fn remove(account: Account, email: String) -> Result<(), Error> {
@@ -243,6 +229,57 @@ impl store::Guest for Jmap {
     fn is_change(account: Account, event: String, data: String) -> bool {
         event == "state" && touches(&data, &account.remote_id)
     }
+}
+
+impl exports::dockpost::provider::mail_html::Guest for Jmap {
+    fn save_draft(
+        account: Account,
+        message: store::Outgoing,
+        html: String,
+    ) -> Result<String, Error> {
+        save_draft(&account, &message, Some(html))
+    }
+
+    fn submit(account: Account, message: store::Outgoing, html: String) -> Result<(), Error> {
+        submit(&account, &message, Some(html))
+    }
+}
+
+fn save_draft(
+    account: &Account,
+    message: &store::Outgoing,
+    html: Option<String>,
+) -> Result<String, Error> {
+    let context = Context::load(account, message)?;
+    let mut request = Request::new();
+    let email = context.draft(message, html).to_email(&context.drafts);
+    let call = request.email_create(&account.remote_id, Some(email), &replaced(message));
+    let result: SetResponse = context.call(request, &call)?;
+    // A replaced draft that is gone was changed elsewhere: both versions stay.
+    result.created_id("new").map_err(refused)
+}
+
+fn submit(account: &Account, message: &store::Outgoing, html: Option<String>) -> Result<(), Error> {
+    let context = Context::load(account, message)?;
+    let remote = account.remote_id.as_str();
+    let mut request = Request::new();
+    let (_, find) = request.email_find_message_id(remote, &message.message_id);
+    let found: GetResponse<Sent> = context.call(request, &find)?;
+    if let Some(earlier) = found.list.first() {
+        // An earlier attempt got further than its answer did.
+        if !earlier.is_draft() {
+            return Ok(());
+        }
+        let mut request = Request::new();
+        let query = request.email_submission_query(remote, &earlier.id);
+        let submissions: QueryResponse = context.call(request, &query)?;
+        if !submissions.ids.is_empty() {
+            return Ok(());
+        }
+        return context.send(&earlier.id, None, &[]);
+    }
+    let email = context.draft(message, html).to_email(&context.drafts);
+    context.send("#new", Some(email), &replaced(message))
 }
 
 export!(Jmap);
@@ -463,7 +500,8 @@ impl Context {
         })
     }
 
-    fn draft(&self, message: &store::Outgoing) -> Draft {
+    /// The message as JMAP creates it; with `html`, `text` is its plain-text alternative.
+    fn draft(&self, message: &store::Outgoing, html: Option<String>) -> Draft {
         let list = |addresses: &[store::Address]| {
             addresses
                 .iter()
@@ -490,6 +528,7 @@ impl Context {
             bcc: list(&message.bcc),
             subject: message.subject.clone(),
             text: message.text.clone(),
+            html,
             in_reply_to,
             references,
         }
