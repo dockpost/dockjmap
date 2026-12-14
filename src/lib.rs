@@ -12,7 +12,7 @@ use dockpost_jmap::{
 use dockpost_model::{self as model, AccountId};
 use serde::Deserialize;
 
-wit_bindgen::generate!({ world: "groupware-provider", path: "../../wit" });
+wit_bindgen::generate!({ world: "groupware-provider", path: "wit" });
 
 mod calendar;
 mod tasks;
