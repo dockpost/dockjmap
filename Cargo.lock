@@ -27,9 +27,9 @@ dependencies = [
 
 [[package]]
 name = "dockpost-jmap"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fef7e1ef416d9f3c8a471523dc69cf165570f11f17b40809e7648f8cc451807a"
+checksum = "c24dee6e7c134782bd0f1c5273514637b1590f04620ed3cac97ba04fa922a151"
 dependencies = [
  "dockpost-model",
  "jiff",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "dockpost-jmap-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dockpost-jmap",
  "dockpost-model",
@@ -54,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "dockpost-model"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9b64a56268ab341b5f1d1c404edb6184d1eda2ad673a233bee9c410b7fef967"
+checksum = "2edc369b197a695fd12cb431587749bf8732ef2f620e215993402db524b178ec"
 dependencies = [
  "jiff",
 ]
