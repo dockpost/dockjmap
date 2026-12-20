@@ -10,15 +10,16 @@ use dockpost_jmap::{
     Request, Response, Sent, Session, SetResponse,
 };
 use dockpost_model::{self as model, AccountId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.2.0;
-            export dockpost:provider/mail-html@1.2.0;
-            export dockpost:provider/mail-attachments@1.2.0;
+            include dockpost:provider/groupware-provider@1.3.0;
+            export dockpost:provider/mail-html@1.3.0;
+            export dockpost:provider/mail-attachments@1.3.0;
+            export dockpost:provider/mail-files@1.3.0;
         }
     ",
     path: "wit",
@@ -31,6 +32,7 @@ mod tasks;
 
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
+use exports::dockpost::provider::mail_files as files;
 use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
 
 /// The newest emails fetched on the first sync; older ones are loaded on demand.
@@ -262,25 +264,115 @@ fn save_draft(
 
 fn submit(account: &Account, message: &store::Outgoing, html: Option<String>) -> Result<(), Error> {
     let context = Context::load(account, message)?;
-    let remote = account.remote_id.as_str();
-    let mut request = Request::new();
-    let (_, find) = request.email_find_message_id(remote, &message.message_id);
-    let found: GetResponse<Sent> = context.call(request, &find)?;
-    if let Some(earlier) = found.list.first() {
-        // An earlier attempt got further than its answer did.
-        if !earlier.is_draft() {
-            return Ok(());
-        }
-        let mut request = Request::new();
-        let query = request.email_submission_query(remote, &earlier.id);
-        let submissions: QueryResponse = context.call(request, &query)?;
-        if !submissions.ids.is_empty() {
-            return Ok(());
-        }
-        return context.send(&earlier.id, None, &[]);
+    let Some(unsent) = context.unsent(&message.message_id)? else {
+        return Ok(());
+    };
+    if let Some(earlier) = unsent.first() {
+        return context.send(earlier, None, &[]);
     }
     let email = context.draft(message, html).to_email(&context.drafts);
     context.send("#new", Some(email), &replaced(message))
+}
+
+/// What a submission with files remembers between its uploads.
+#[derive(Debug, Serialize, Deserialize)]
+struct Uploads {
+    url: String,
+    /// The blobs of the files uploaded so far, in order.
+    blobs: Vec<String>,
+}
+
+impl files::Guest for Jmap {
+    /// Uploads the files one by one (RFC 8620, section 6.1), then sends the message.
+    fn submit(
+        account: Account,
+        message: store::Outgoing,
+        html: Option<String>,
+        files: Vec<files::File>,
+        answer: Option<files::Answer>,
+    ) -> Result<files::Step, Error> {
+        let uploads = match answer {
+            Some(answer) => uploaded(answer)?,
+            None => {
+                let context = Context::load(&account, &message)?;
+                if context.unsent(&message.message_id)?.is_none() {
+                    return Ok(files::Step::Sent);
+                }
+                let account = percent_encode(&account.remote_id);
+                Uploads {
+                    url: context.session.upload_url.replace("{accountId}", &account),
+                    blobs: Vec::new(),
+                }
+            }
+        };
+        if let Some(file) = files.get(uploads.blobs.len()) {
+            return Ok(files::Step::Upload(files::Upload {
+                method: "POST".to_owned(),
+                url: uploads.url.clone(),
+                headers: vec![("content-type".to_owned(), file.media_type.clone())],
+                body: vec![files::Part::Bytes(files::Range {
+                    index: uploads.blobs.len() as u32,
+                    start: 0,
+                    end: file.size,
+                })],
+                state: serde_json::to_string(&uploads).map_err(failed)?,
+            }));
+        }
+        let context = Context::load(&account, &message)?;
+        // Drafts an earlier attempt left may lack files: this message replaces them.
+        let Some(mut obsolete) = context.unsent(&message.message_id)? else {
+            return Ok(files::Step::Sent);
+        };
+        obsolete.extend(replaced(&message));
+        obsolete.sort();
+        obsolete.dedup();
+        let mut email = context.draft(&message, html).to_email(&context.drafts);
+        email["attachments"] = attachments(&files, &uploads.blobs);
+        context.send("#new", Some(email), &obsolete)?;
+        Ok(files::Step::Sent)
+    }
+}
+
+/// The uploads so far, with the blob the server's answer names.
+fn uploaded(answer: files::Answer) -> Result<Uploads, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Blob {
+        blob_id: String,
+    }
+    match answer.status {
+        413 => {
+            let reason = "a file is larger than the server accepts";
+            return Err(Error::Failed(reason.to_owned()));
+        }
+        // Such as Stalwart's upload quota; the core tries again later.
+        429 => {
+            let reason = "the server takes no more uploads for now";
+            return Err(Error::Unreachable(reason.to_owned()));
+        }
+        _ => {}
+    }
+    let body = accepted(answer.status, answer.body)?;
+    let blob: Blob = serde_json::from_str(&body).map_err(failed)?;
+    let mut uploads: Uploads = serde_json::from_str(&answer.state).map_err(failed)?;
+    uploads.blobs.push(blob.blob_id);
+    Ok(uploads)
+}
+
+/// The `attachments` of the `Email/set` create object (RFC 8621, section 4.6).
+fn attachments(files: &[files::File], blobs: &[String]) -> serde_json::Value {
+    files
+        .iter()
+        .zip(blobs)
+        .map(|(file, blob)| {
+            serde_json::json!({
+                "blobId": blob,
+                "type": file.media_type,
+                "name": file.name,
+                "disposition": "attachment",
+            })
+        })
+        .collect()
 }
 
 export!(Jmap);
@@ -453,25 +545,26 @@ impl exports::dockpost::provider::mail_attachments::Guest for Jmap {
 
 /// The session's `downloadUrl` template filled in (RFC 8620, section 2).
 fn download_url(template: &str, account: &str, blob: &str, part: &EmailBodyPart) -> String {
-    let encode = |value: &str| -> String {
-        value
-            .bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                    char::from(b).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect()
-    };
     template
-        .replace("{accountId}", &encode(account))
-        .replace("{blobId}", &encode(blob))
-        .replace("{type}", &encode(&part.media_type))
+        .replace("{accountId}", &percent_encode(account))
+        .replace("{blobId}", &percent_encode(blob))
+        .replace("{type}", &percent_encode(&part.media_type))
         .replace(
             "{name}",
-            &encode(part.name.as_deref().unwrap_or("attachment")),
+            &percent_encode(part.name.as_deref().unwrap_or("attachment")),
         )
+}
+
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn session(account: &Account) -> Result<Session, Error> {
@@ -495,12 +588,16 @@ fn send(method: http::Method, url: &str, body: Option<String>) -> Result<String,
         http::Error::NotPermitted(url) => Error::NotPermitted(url),
         http::Error::Failed(reason) => Error::Unreachable(reason),
     })?;
-    match response.status {
-        200 => Ok(response.body),
+    accepted(response.status, response.body)
+}
+
+/// The body of a successful answer.
+fn accepted(status: u16, body: String) -> Result<String, Error> {
+    match status {
+        200 | 201 => Ok(body),
         401 | 403 => Err(Error::Unauthorized),
         429 | 500.. => Err(Error::Unreachable(format!(
-            "the server answered HTTP {}",
-            response.status
+            "the server answered HTTP {status}"
         ))),
         status => Err(Error::Failed(format!("the server answered HTTP {status}"))),
     }
@@ -617,6 +714,29 @@ impl Context {
         Response::parse(&body)
             .and_then(|r| r.get(call))
             .map_err(failed)
+    }
+
+    /// The drafts earlier attempts to send this message left, or `None` if one got
+    /// further than its answer did: the message is out.
+    fn unsent(&self, message_id: &str) -> Result<Option<Vec<String>>, Error> {
+        let remote = self.account.remote_id.as_str();
+        let mut request = Request::new();
+        let (_, find) = request.email_find_message_id(remote, message_id);
+        let found: GetResponse<Sent> = self.call(request, &find)?;
+        let mut drafts = Vec::new();
+        for earlier in found.list {
+            if !earlier.is_draft() {
+                return Ok(None);
+            }
+            let mut request = Request::new();
+            let query = request.email_submission_query(remote, &earlier.id);
+            let submissions: QueryResponse = self.call(request, &query)?;
+            if !submissions.ids.is_empty() {
+                return Ok(None);
+            }
+            drafts.push(earlier.id);
+        }
+        Ok(Some(drafts))
     }
 
     /// Creates `email` if given (as `#new`), submits `email_id` and destroys `destroy`.
@@ -764,6 +884,33 @@ mod tests {
             download_url(template, "A1", "b/1", &part),
             "https://jmap.example.com/download/A1/b%2F1/Q1%20report.pdf?accept=application%2Fpdf"
         );
+    }
+
+    #[test]
+    fn each_upload_adds_its_blob() {
+        let answer = |status, body: &str| files::Answer {
+            state: r#"{"url":"https://jmap.example.com/upload/A1/","blobs":["b1"]}"#.to_owned(),
+            status,
+            headers: Vec::new(),
+            body: body.to_owned(),
+        };
+        let file = |name: &str| files::File {
+            name: name.to_owned(),
+            media_type: "text/plain".to_owned(),
+            size: 1,
+        };
+
+        let uploads = uploaded(answer(201, r#"{"accountId":"A1","blobId":"b2"}"#)).unwrap();
+        let listed = attachments(&[file("a.txt"), file("b.txt")], &uploads.blobs);
+
+        assert_eq!(listed[0]["blobId"], "b1");
+        assert_eq!(listed[1]["blobId"], "b2");
+        assert_eq!(listed[1]["name"], "b.txt");
+        assert!(matches!(uploaded(answer(413, "")), Err(Error::Failed(_))));
+        assert!(matches!(
+            uploaded(answer(429, "")),
+            Err(Error::Unreachable(_))
+        ));
     }
 
     #[test]
