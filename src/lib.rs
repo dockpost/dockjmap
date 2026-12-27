@@ -16,10 +16,11 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.3.0;
-            export dockpost:provider/mail-html@1.3.0;
-            export dockpost:provider/mail-attachments@1.3.0;
-            export dockpost:provider/mail-files@1.3.0;
+            include dockpost:provider/groupware-provider@1.4.0;
+            export dockpost:provider/mail-html@1.4.0;
+            export dockpost:provider/mail-attachments@1.4.0;
+            export dockpost:provider/mail-files@1.4.0;
+            export dockpost:provider/mail-recipients@1.4.0;
         }
     ",
     path: "wit",
@@ -33,6 +34,7 @@ mod tasks;
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
 use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
 
 /// The newest emails fetched on the first sync; older ones are loaded on demand.
@@ -330,6 +332,60 @@ impl files::Guest for Jmap {
         email["attachments"] = attachments(&files, &uploads.blobs);
         context.send("#new", Some(email), &obsolete)?;
         Ok(files::Step::Sent)
+    }
+}
+
+impl recipients::Guest for Jmap {
+    fn recipients(account: Account, email: String) -> Result<Option<Addressees>, Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        request.using(dockpost_jmap::MAIL);
+        let call = request.call(
+            "Email/get",
+            serde_json::json!({
+                "accountId": account.remote_id,
+                "ids": [email],
+                "properties": ["to", "cc", "bcc", "replyTo"],
+            }),
+        );
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<Headers> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        Ok(result.list.into_iter().next().map(Headers::into_addressees))
+    }
+}
+
+/// An email's address headers, each `null` if the email has none (RFC 8621, section 4.1.3).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Headers {
+    to: Option<Vec<EmailAddress>>,
+    cc: Option<Vec<EmailAddress>>,
+    bcc: Option<Vec<EmailAddress>>,
+    reply_to: Option<Vec<EmailAddress>>,
+}
+
+impl Headers {
+    fn into_addressees(self) -> Addressees {
+        let list = |addresses: Option<Vec<EmailAddress>>| {
+            (addresses.into_iter().flatten())
+                .map(|a| store::Address {
+                    name: a.name,
+                    email: a.email,
+                })
+                .collect()
+        };
+        Addressees {
+            to: list(self.to),
+            cc: list(self.cc),
+            bcc: list(self.bcc),
+            reply_to: list(self.reply_to),
+        }
     }
 }
 
@@ -884,6 +940,21 @@ mod tests {
             download_url(template, "A1", "b/1", &part),
             "https://jmap.example.com/download/A1/b%2F1/Q1%20report.pdf?accept=application%2Fpdf"
         );
+    }
+
+    #[test]
+    fn missing_address_headers_are_empty_lists() {
+        let headers: Headers = serde_json::from_value(serde_json::json!({
+            "id": "e1", "to": [{ "name": null, "email": "to@example.com" }],
+            "cc": [{ "name": "Joe", "email": "joe@example.com" }], "bcc": null
+        }))
+        .unwrap();
+
+        let found = headers.into_addressees();
+
+        assert_eq!(found.to[0].email, "to@example.com");
+        assert_eq!(found.cc[0].name.as_deref(), Some("Joe"));
+        assert!(found.bcc.is_empty() && found.reply_to.is_empty());
     }
 
     #[test]
