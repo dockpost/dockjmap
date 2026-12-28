@@ -16,11 +16,12 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.4.0;
-            export dockpost:provider/mail-html@1.4.0;
-            export dockpost:provider/mail-attachments@1.4.0;
-            export dockpost:provider/mail-files@1.4.0;
-            export dockpost:provider/mail-recipients@1.4.0;
+            include dockpost:provider/groupware-provider@1.5.0;
+            export dockpost:provider/mail-html@1.5.0;
+            export dockpost:provider/mail-attachments@1.5.0;
+            export dockpost:provider/mail-files@1.5.0;
+            export dockpost:provider/mail-recipients@1.5.0;
+            export dockpost:provider/mail-headers@1.5.0;
         }
     ",
     path: "wit",
@@ -34,6 +35,7 @@ mod tasks;
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
 use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
 
@@ -387,6 +389,51 @@ impl Headers {
             reply_to: list(self.reply_to),
         }
     }
+}
+
+impl headers::Guest for Jmap {
+    fn headers(
+        account: Account,
+        email: String,
+        names: Vec<String>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let session = session(&account)?;
+        let properties: Vec<_> = names.iter().map(|n| format!("header:{n}:all")).collect();
+        let mut request = Request::new();
+        request.using(dockpost_jmap::MAIL);
+        let call = request.call(
+            "Email/get",
+            serde_json::json!({
+                "accountId": account.remote_id,
+                "ids": [email],
+                "properties": properties,
+            }),
+        );
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<serde_json::Value> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        Ok(result.list.first().map(raw_headers).unwrap_or_default())
+    }
+}
+
+/// The `header:<name>:all` properties of an email, each a list of raw values (RFC 8621,
+/// section 4.1.3).
+fn raw_headers(email: &serde_json::Value) -> Vec<(String, String)> {
+    let properties = email.as_object().into_iter().flatten();
+    properties
+        .filter_map(|(key, values)| Some((key.strip_prefix("header:")?, values.as_array()?)))
+        .flat_map(|(key, values)| {
+            let name = key.split(':').next().unwrap_or(key);
+            (values.iter())
+                .filter_map(|v| v.as_str())
+                .map(move |v| (name.to_owned(), v.to_owned()))
+        })
+        .collect()
 }
 
 /// The uploads so far, with the blob the server's answer names.
@@ -940,6 +987,19 @@ mod tests {
             download_url(template, "A1", "b/1", &part),
             "https://jmap.example.com/download/A1/b%2F1/Q1%20report.pdf?accept=application%2Fpdf"
         );
+    }
+
+    #[test]
+    fn raw_headers_come_with_their_names() {
+        let email = serde_json::json!({
+            "id": "e1", "header:List-Unsubscribe:all": [" <https://example.com/u>"],
+            "header:List-Unsubscribe-Post:all": []
+        });
+
+        let found = raw_headers(&email);
+
+        let expected = ("List-Unsubscribe", " <https://example.com/u>");
+        assert_eq!(found, [(expected.0.to_owned(), expected.1.to_owned())]);
     }
 
     #[test]
