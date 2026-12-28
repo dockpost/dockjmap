@@ -743,15 +743,7 @@ impl Context {
                 .ok_or_else(|| Error::Failed(format!("the account has no {role} folder")))
         };
         let identities: GetResponse<Identity> = response.get(&identities).map_err(failed)?;
-        let from = message.from.as_ref().map(|a| a.email.to_lowercase());
-        let identity = identities
-            .list
-            .iter()
-            .find(|i| {
-                from.as_deref()
-                    .is_none_or(|from| i.email.to_lowercase() == from)
-            })
-            .cloned()
+        let identity = sending_as(identities.list, message.from.as_ref())
             .ok_or_else(|| Error::Failed("the account has no identity to send as".to_owned()))?;
         let reply = match reply {
             Some(call) => {
@@ -969,6 +961,23 @@ fn email(email: EmailSummary) -> store::Email {
     }
 }
 
+/// The identity with the sender's address, else the first: an alias may have none of its own.
+/// It carries the name the user chose, if any.
+fn sending_as(identities: Vec<Identity>, from: Option<&store::Address>) -> Option<Identity> {
+    let at = from
+        .and_then(|from| {
+            identities
+                .iter()
+                .position(|i| i.email.eq_ignore_ascii_case(&from.email))
+        })
+        .unwrap_or(0);
+    let mut identity = identities.into_iter().nth(at)?;
+    if let Some(name) = from.and_then(|from| from.name.clone()) {
+        identity.name = name;
+    }
+    Some(identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1051,39 @@ mod tests {
             uploaded(answer(429, "")),
             Err(Error::Unreachable(_))
         ));
+    }
+
+    #[test]
+    fn sends_under_the_chosen_name_with_the_identity_of_the_address() {
+        let identity = |id: &str, email: &str| Identity {
+            id: id.to_owned(),
+            name: "From the server".to_owned(),
+            email: email.to_owned(),
+        };
+        let identities = vec![
+            identity("1", "first@example.com"),
+            identity("2", "Jane@example.com"),
+        ];
+        let from = |email: &str| store::Address {
+            name: Some("Jane Doe".to_owned()),
+            email: email.to_owned(),
+        };
+        let picked = |from: Option<store::Address>| {
+            let identity = sending_as(identities.clone(), from.as_ref()).unwrap();
+            (identity.id, identity.name)
+        };
+        let pair = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+
+        assert_eq!(picked(None), pair("1", "From the server"));
+        assert_eq!(
+            picked(Some(from("jane@example.com"))),
+            pair("2", "Jane Doe")
+        );
+        assert_eq!(
+            picked(Some(from("alias@example.com"))),
+            pair("1", "Jane Doe")
+        );
+        assert!(sending_as(Vec::new(), None).is_none());
     }
 
     #[test]
