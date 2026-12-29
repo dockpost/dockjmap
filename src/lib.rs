@@ -16,15 +16,17 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.7.0;
-            export dockpost:provider/mail-html@1.7.0;
-            export dockpost:provider/mail-attachments@1.7.0;
-            export dockpost:provider/mail-files@1.7.0;
-            export dockpost:provider/mail-recipients@1.7.0;
-            export dockpost:provider/mail-headers@1.7.0;
-            export dockpost:provider/mail-bodies@1.7.0;
-            export dockpost:provider/mail-search@1.7.0;
-            export dockpost:provider/mail-embedded@1.7.0;
+            include dockpost:provider/groupware-provider@1.8.0;
+            export dockpost:provider/mail-html@1.8.0;
+            export dockpost:provider/mail-attachments@1.8.0;
+            export dockpost:provider/mail-files@1.8.0;
+            export dockpost:provider/mail-recipients@1.8.0;
+            export dockpost:provider/mail-headers@1.8.0;
+            export dockpost:provider/mail-bodies@1.8.0;
+            export dockpost:provider/mail-search@1.8.0;
+            export dockpost:provider/mail-embedded@1.8.0;
+            export dockpost:provider/mail-folders@1.8.0;
+            export dockpost:provider/mail-rules@1.8.0;
         }
     ",
     path: "wit",
@@ -33,6 +35,7 @@ wit_bindgen::generate!({
 });
 
 mod calendar;
+mod sieve;
 mod tasks;
 
 use dockpost::provider::http;
@@ -906,10 +909,19 @@ fn session(account: &Account) -> Result<Session, Error> {
 }
 
 fn send(method: http::Method, url: &str, body: Option<String>) -> Result<String, Error> {
+    send_with(method, url, Vec::new(), body)
+}
+
+fn send_with(
+    method: http::Method,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+) -> Result<String, Error> {
     let request = http::Request {
         method,
         url: url.to_owned(),
-        headers: Vec::new(),
+        headers,
         body,
     };
     let response = http::send(&request).map_err(|error| match error {
@@ -917,6 +929,165 @@ fn send(method: http::Method, url: &str, body: Option<String>) -> Result<String,
         http::Error::Failed(reason) => Error::Unreachable(reason),
     })?;
     accepted(response.status, response.body)
+}
+
+/// Calls methods `dockpost-jmap` has no types for, in one request, and returns their answers. An
+/// error, or an object that a `/set` refused, fails the whole.
+fn methods(
+    session: &Session,
+    using: &[&str],
+    calls: &[(&str, serde_json::Value)],
+) -> Result<Vec<serde_json::Value>, Error> {
+    let mut all = vec!["urn:ietf:params:jmap:core"];
+    all.extend(using);
+    let calls: Vec<_> = (calls.iter().enumerate())
+        .map(|(i, (name, arguments))| serde_json::json!([name, arguments, i.to_string()]))
+        .collect();
+    let request = serde_json::json!({ "using": all, "methodCalls": calls });
+    let request = http::Request {
+        method: http::Method::Post,
+        url: session.api_url.clone(),
+        headers: Vec::new(),
+        body: Some(request.to_string()),
+    };
+    let response = http::send(&request).map_err(|error| match error {
+        http::Error::NotPermitted(url) => Error::NotPermitted(url),
+        http::Error::Failed(reason) => Error::Unreachable(reason),
+    })?;
+    if response.status == 400 {
+        // A problem of the whole request, such as an unknown capability (RFC 8620, 3.6.1).
+        return Err(Error::Failed(response.body));
+    }
+    let body = accepted(response.status, response.body)?;
+    answers(&body)
+}
+
+fn answers(body: &str) -> Result<Vec<serde_json::Value>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Answers {
+        method_responses: Vec<(String, serde_json::Value, String)>,
+    }
+    let answers: Answers = serde_json::from_str(body).map_err(failed)?;
+    let mut done = Vec::new();
+    for (name, answer, _) in answers.method_responses {
+        if name == "error" {
+            return Err(refused(serde_json::from_value(answer).map_err(failed)?));
+        }
+        for kind in ["notCreated", "notUpdated", "notDestroyed"] {
+            let error = answer[kind].as_object().and_then(|o| o.values().next());
+            if let Some(error) = error {
+                return Err(refused(
+                    serde_json::from_value(error.clone()).map_err(failed)?,
+                ));
+            }
+        }
+        done.push(answer);
+    }
+    Ok(done)
+}
+
+/// A blob's content as text.
+fn download(session: &Session, account: &str, blob: &str) -> Result<String, Error> {
+    let url = (session.download_url)
+        .replace("{accountId}", &percent_encode(account))
+        .replace("{blobId}", &percent_encode(blob))
+        .replace("{type}", "text%2Fplain")
+        .replace("{name}", "script");
+    send(http::Method::Get, &url, None)
+}
+
+const MAIL: &str = "urn:ietf:params:jmap:mail";
+
+/// Changes one mailbox.
+fn update_mailbox(
+    account: &Account,
+    mailbox: &str,
+    change: &serde_json::Value,
+) -> Result<(), Error> {
+    let session = session(account)?;
+    let set = serde_json::json!({ "accountId": account.remote_id, "update": { mailbox: change } });
+    methods(&session, &[MAIL], &[("Mailbox/set", set)]).map(drop)
+}
+
+impl exports::dockpost::provider::mail_folders::Guest for Jmap {
+    fn create(account: Account, name: String, parent: Option<String>) -> Result<String, Error> {
+        let session = session(&account)?;
+        // Other programs list only the folders the user subscribed to.
+        let new = serde_json::json!({ "name": name, "parentId": parent, "isSubscribed": true });
+        let set = serde_json::json!({ "accountId": account.remote_id, "create": { "new": new } });
+        let answers = methods(&session, &[MAIL], &[("Mailbox/set", set)])?;
+        let id = answers[0]["created"]["new"]["id"].as_str();
+        id.map(str::to_owned).ok_or_else(|| failed("no ID"))
+    }
+
+    fn rename(account: Account, mailbox: String, name: String) -> Result<(), Error> {
+        update_mailbox(&account, &mailbox, &serde_json::json!({ "name": name }))
+    }
+
+    fn reparent(
+        account: Account,
+        mailbox: String,
+        parent: Option<String>,
+    ) -> Result<String, Error> {
+        update_mailbox(
+            &account,
+            &mailbox,
+            &serde_json::json!({ "parentId": parent }),
+        )?;
+        Ok(mailbox)
+    }
+
+    fn remove(account: Account, mailbox: String) -> Result<(), Error> {
+        let session = session(&account)?;
+        let get = serde_json::json!({
+            "accountId": account.remote_id, "properties": ["id", "parentId"],
+        });
+        let answers = methods(&session, &[MAIL], &[("Mailbox/get", get)])?;
+        let folders: Vec<Placed> =
+            serde_json::from_value(answers[0]["list"].clone()).map_err(failed)?;
+        // One call each: a folder goes only once those in it are gone.
+        let calls: Vec<_> = (innermost_first(&folders, &mailbox).into_iter())
+            .map(|id| {
+                let set = serde_json::json!({
+                    "accountId": account.remote_id, "destroy": [id], "onDestroyRemoveEmails": true,
+                });
+                ("Mailbox/set", set)
+            })
+            .collect();
+        if calls.is_empty() {
+            return Ok(());
+        }
+        methods(&session, &[MAIL], &calls).map(drop)
+    }
+}
+
+/// Where a folder is.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Placed {
+    id: String,
+    parent_id: Option<String>,
+}
+
+/// A folder and all in it, each after those it holds; nothing if it is gone.
+fn innermost_first<'a>(folders: &'a [Placed], top: &str) -> Vec<&'a str> {
+    let mut found: Vec<&str> = (folders.iter())
+        .filter(|f| f.id == top)
+        .map(|f| f.id.as_str())
+        .collect();
+    let mut next = 0;
+    while let Some(parent) = found.get(next).copied() {
+        for folder in folders {
+            let inside = folder.parent_id.as_deref() == Some(parent);
+            if inside && !found.contains(&folder.id.as_str()) {
+                found.push(&folder.id);
+            }
+        }
+        next += 1;
+    }
+    found.reverse();
+    found
 }
 
 /// The body of a successful answer.
@@ -1362,6 +1533,31 @@ mod tests {
             pair("1", "Jane Doe")
         );
         assert!(sending_as(Vec::new(), None).is_none());
+    }
+
+    #[test]
+    fn a_folder_goes_after_those_it_holds() {
+        let folder = |id: &str, parent: Option<&str>| Placed {
+            id: id.to_owned(),
+            parent_id: parent.map(str::to_owned),
+        };
+        let folders = [
+            folder("c", Some("b")),
+            folder("a", None),
+            folder("b", Some("a")),
+            folder("other", None),
+        ];
+
+        assert_eq!(innermost_first(&folders, "a"), ["c", "b", "a"]);
+        assert!(innermost_first(&folders, "gone").is_empty());
+    }
+
+    #[test]
+    fn a_refused_object_fails_the_call() {
+        let refused = r#"{"methodResponses": [["Mailbox/set", {"created": null,
+            "notCreated": {"new": {"type": "invalidProperties", "description": "taken"}}}, "0"]]}"#;
+        let error = answers(refused).unwrap_err();
+        assert!(matches!(error, Error::Failed(reason) if reason.contains("taken")));
     }
 
     #[test]
