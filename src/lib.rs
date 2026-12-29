@@ -16,12 +16,14 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.5.0;
-            export dockpost:provider/mail-html@1.5.0;
-            export dockpost:provider/mail-attachments@1.5.0;
-            export dockpost:provider/mail-files@1.5.0;
-            export dockpost:provider/mail-recipients@1.5.0;
-            export dockpost:provider/mail-headers@1.5.0;
+            include dockpost:provider/groupware-provider@1.6.0;
+            export dockpost:provider/mail-html@1.6.0;
+            export dockpost:provider/mail-attachments@1.6.0;
+            export dockpost:provider/mail-files@1.6.0;
+            export dockpost:provider/mail-recipients@1.6.0;
+            export dockpost:provider/mail-headers@1.6.0;
+            export dockpost:provider/mail-bodies@1.6.0;
+            export dockpost:provider/mail-search@1.6.0;
         }
     ",
     path: "wit",
@@ -39,8 +41,11 @@ use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
 use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
 
-/// The newest emails fetched on the first sync; older ones are loaded on demand.
-const INITIAL_EMAILS: u64 = 500;
+/// Emails fetched per round, newest first, until all are: 500 is what servers allow at least.
+const PAGE: u64 = 500;
+
+/// The most of one body part, as for a body asked for alone.
+const MAX_BODY_BYTES: u64 = 4 << 20;
 
 struct Jmap;
 
@@ -131,7 +136,12 @@ impl store::Guest for Jmap {
         let remote = account.remote_id.as_str();
         let mut request = Request::new();
         let mailbox_calls = plan_mailboxes(&mut request, remote, states.mailboxes.as_deref());
-        let email_calls = plan_emails(&mut request, remote, states.emails.as_deref());
+        let progress = states.emails.as_deref().map(Progress::parse);
+        let email_calls = plan_emails(&mut request, remote, progress.as_ref());
+        let older_calls = progress
+            .as_ref()
+            .and_then(|p| p.next)
+            .map(|next| plan_page(&mut request, remote, next));
         let body = send(
             http::Method::Post,
             &session.api_url,
@@ -151,6 +161,14 @@ impl store::Guest for Jmap {
         };
         apply_mailboxes(&response, mailbox_calls, &mut changes)?;
         apply_emails(&response, email_calls, &mut changes)?;
+        if let Some(calls) = older_calls {
+            apply_older(
+                &response,
+                calls,
+                progress.and_then(|p| p.next),
+                &mut changes,
+            )?;
+        }
         Ok(changes)
     }
 
@@ -437,6 +455,84 @@ fn raw_headers(email: &serde_json::Value) -> Vec<(String, String)> {
 }
 
 /// The uploads so far, with the blob the server's answer names.
+impl exports::dockpost::provider::mail_bodies::Guest for Jmap {
+    fn bodies(
+        account: Account,
+        emails: Vec<String>,
+    ) -> Result<Vec<(String, store::MessageBody)>, Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        request.using(dockpost_jmap::MAIL);
+        let call = request.call(
+            "Email/get",
+            serde_json::json!({
+                "accountId": account.remote_id,
+                "ids": emails,
+                "properties": ["id", "htmlBody", "textBody", "bodyValues"],
+                "fetchHTMLBodyValues": true,
+                "fetchTextBodyValues": true,
+                "maxBodyValueBytes": MAX_BODY_BYTES,
+            }),
+        );
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let result: GetResponse<EmailBody> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        let body = |body: EmailBody| {
+            let (html, text) = (body.html(), body.text());
+            (body.id, store::MessageBody { html, text })
+        };
+        Ok(result.list.into_iter().map(body).collect())
+    }
+}
+
+impl exports::dockpost::provider::mail_search::Guest for Jmap {
+    fn search(
+        account: Account,
+        words: Vec<String>,
+        limit: u32,
+    ) -> Result<Vec<store::Email>, Error> {
+        let session = session(&account)?;
+        let mut request = Request::new();
+        request.using(dockpost_jmap::MAIL);
+        let conditions: Vec<_> = (words.iter())
+            .map(|word| serde_json::json!({ "text": word }))
+            .collect();
+        let query = request.call(
+            "Email/query",
+            serde_json::json!({
+                "accountId": account.remote_id,
+                "filter": { "operator": "AND", "conditions": conditions },
+                "sort": [{ "property": "receivedAt", "isAscending": false }],
+                "limit": limit,
+            }),
+        );
+        let get =
+            request.email_get_summaries(&account.remote_id, query.reference("Email/query", "/ids"));
+        let body = send(
+            http::Method::Post,
+            &session.api_url,
+            Some(request.to_json()),
+        )?;
+        let response = Response::parse(&body).map_err(failed)?;
+        // Its IDs come in the order asked for, the emails in any.
+        let found: Found = response.get(&query).map_err(failed)?;
+        let emails: GetResponse<EmailSummary> = response.get(&get).map_err(failed)?;
+        let mut emails: Vec<_> = emails.list.into_iter().map(email).collect();
+        emails.sort_by_key(|e| found.ids.iter().position(|id| *id == e.id));
+        Ok(emails)
+    }
+}
+
+#[derive(Deserialize)]
+struct Found {
+    ids: Vec<String>,
+}
+
 fn uploaded(answer: files::Answer) -> Result<Uploads, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -480,6 +576,82 @@ fn attachments(files: &[files::File], blobs: &[String]) -> serde_json::Value {
 
 export!(Jmap);
 
+/// How far the emails are synced, as the core keeps it between syncs.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Progress {
+    /// The server's `Email` state.
+    state: String,
+    /// Where the next page of older emails starts, until all are there.
+    next: Option<u64>,
+}
+
+impl Progress {
+    /// Before version 0.8.0 the core kept the server's state alone, and no older emails.
+    fn parse(kept: &str) -> Self {
+        serde_json::from_str(kept).unwrap_or_else(|_| Self {
+            state: kept.to_owned(),
+            next: Some(0),
+        })
+    }
+
+    fn kept(&self) -> Option<String> {
+        Some(serde_json::to_string(self).expect("a string and a number"))
+    }
+}
+
+/// Where the page after one at `position` starts, which held `got` of `total` emails, or `None`
+/// after the last. If emails were `destroyed` since the page before, the ones after them
+/// moved up and may have slipped past: it starts that much earlier.
+fn page_after(position: u64, got: u64, total: Option<u64>, destroyed: u64) -> Option<u64> {
+    if destroyed > 0 && position > 0 {
+        return Some(position.saturating_sub(destroyed));
+    }
+    let next = position + got;
+    (got > 0 && total.is_none_or(|total| next < total)).then_some(next)
+}
+
+struct PageCalls {
+    query: CallId,
+    get: CallId,
+}
+
+fn plan_page(request: &mut Request, account: &str, position: u64) -> PageCalls {
+    let query = EmailQuery {
+        position,
+        limit: PAGE,
+        ..EmailQuery::default()
+    };
+    let query = request.email_query(account, &query);
+    let get = request.email_get_summaries(account, query.reference("Email/query", "/ids"));
+    PageCalls { query, get }
+}
+
+/// Adds a page of older emails to a round of changes, which come first: they count what was
+/// destroyed, and say when everything starts over.
+fn apply_older(
+    response: &Response,
+    calls: PageCalls,
+    position: Option<u64>,
+    out: &mut Changes,
+) -> Result<(), Error> {
+    let Some(kept) = out.states.emails.as_deref() else {
+        return Ok(());
+    };
+    let mut progress = Progress::parse(kept);
+    let query: QueryResponse = response.get(&calls.query).map_err(failed)?;
+    let page: GetResponse<EmailSummary> = response.get(&calls.get).map_err(failed)?;
+    out.emails.extend(page.list.into_iter().map(email));
+    progress.next = page_after(
+        position.unwrap_or(0),
+        query.ids.len() as u64,
+        query.total,
+        out.removed_emails.len() as u64,
+    );
+    out.more |= progress.next.is_some();
+    out.states.emails = progress.kept();
+    Ok(())
+}
+
 enum Calls {
     Full(CallId),
     Changes {
@@ -505,23 +677,25 @@ fn plan_mailboxes(request: &mut Request, account: &str, state: Option<&str>) -> 
     }
 }
 
-fn plan_emails(request: &mut Request, account: &str, state: Option<&str>) -> Calls {
-    let Some(state) = state else {
-        let query = EmailQuery {
-            limit: INITIAL_EMAILS,
-            ..EmailQuery::default()
-        };
-        let query = request.email_query(account, &query);
-        return Calls::Full(
-            request.email_get_summaries(account, query.reference("Email/query", "/ids")),
-        );
+enum EmailCalls {
+    First(PageCalls),
+    Changes {
+        changes: CallId,
+        created: CallId,
+        updated: CallId,
+    },
+}
+
+fn plan_emails(request: &mut Request, account: &str, progress: Option<&Progress>) -> EmailCalls {
+    let Some(progress) = progress else {
+        return EmailCalls::First(plan_page(request, account, 0));
     };
-    let changes = request.email_changes(account, state);
+    let changes = request.email_changes(account, &progress.state);
     let created =
         request.email_get_summaries(account, changes.reference("Email/changes", "/created"));
     let updated =
         request.email_get_summaries(account, changes.reference("Email/changes", "/updated"));
-    Calls::Changes {
+    EmailCalls::Changes {
         changes,
         created,
         updated,
@@ -559,14 +733,20 @@ fn apply_mailboxes(response: &Response, calls: Calls, out: &mut Changes) -> Resu
     Ok(())
 }
 
-fn apply_emails(response: &Response, calls: Calls, out: &mut Changes) -> Result<(), Error> {
+fn apply_emails(response: &Response, calls: EmailCalls, out: &mut Changes) -> Result<(), Error> {
     match calls {
-        Calls::Full(get) => {
+        EmailCalls::First(PageCalls { query, get }) => {
+            let query: QueryResponse = response.get(&query).map_err(failed)?;
             let result: GetResponse<EmailSummary> = response.get(&get).map_err(failed)?;
             out.emails = result.list.into_iter().map(email).collect();
-            out.states.emails = Some(result.state);
+            let progress = Progress {
+                state: result.state,
+                next: page_after(0, query.ids.len() as u64, query.total, 0),
+            };
+            out.more |= progress.next.is_some();
+            out.states.emails = progress.kept();
         }
-        Calls::Changes {
+        EmailCalls::Changes {
             changes,
             created,
             updated,
@@ -582,7 +762,11 @@ fn apply_emails(response: &Response, calls: Calls, out: &mut Changes) -> Result<
                 out.emails.extend(result.list.into_iter().map(email));
             }
             out.removed_emails = changes.destroyed;
-            out.states.emails = Some(changes.new_state);
+            let progress = Progress {
+                state: changes.new_state,
+                next: None,
+            };
+            out.states.emails = progress.kept();
             out.more |= changes.has_more_changes;
         }
     }
@@ -981,6 +1165,26 @@ fn sending_as(identities: Vec<Identity>, from: Option<&store::Address>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_of_older_emails_end_at_the_last_and_skip_none() {
+        assert_eq!(page_after(0, 500, Some(1200), 0), Some(500));
+        assert_eq!(page_after(1000, 200, Some(1200), 0), None);
+        assert_eq!(page_after(500, 0, None, 0), None);
+        // Two of the first 500 are gone: the page asked for at 500 began two too late.
+        assert_eq!(page_after(500, 500, Some(1198), 2), Some(498));
+    }
+
+    #[test]
+    fn a_state_from_before_older_emails_starts_their_first_page() {
+        let old = Progress::parse("sabc");
+        assert_eq!((old.state.as_str(), old.next), ("sabc", Some(0)));
+        let done = Progress {
+            state: "s2".to_owned(),
+            next: None,
+        };
+        assert_eq!(Progress::parse(&done.kept().unwrap()), done);
+    }
 
     #[test]
     fn fills_in_the_download_url_template() {
