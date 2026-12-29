@@ -16,14 +16,15 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.6.0;
-            export dockpost:provider/mail-html@1.6.0;
-            export dockpost:provider/mail-attachments@1.6.0;
-            export dockpost:provider/mail-files@1.6.0;
-            export dockpost:provider/mail-recipients@1.6.0;
-            export dockpost:provider/mail-headers@1.6.0;
-            export dockpost:provider/mail-bodies@1.6.0;
-            export dockpost:provider/mail-search@1.6.0;
+            include dockpost:provider/groupware-provider@1.7.0;
+            export dockpost:provider/mail-html@1.7.0;
+            export dockpost:provider/mail-attachments@1.7.0;
+            export dockpost:provider/mail-files@1.7.0;
+            export dockpost:provider/mail-recipients@1.7.0;
+            export dockpost:provider/mail-headers@1.7.0;
+            export dockpost:provider/mail-bodies@1.7.0;
+            export dockpost:provider/mail-search@1.7.0;
+            export dockpost:provider/mail-embedded@1.7.0;
         }
     ",
     path: "wit",
@@ -36,6 +37,8 @@ mod tasks;
 
 use dockpost::provider::http;
 use exports::dockpost::provider::account::{self, SignedIn};
+use exports::dockpost::provider::mail_attachments::Attachment;
+use exports::dockpost::provider::mail_embedded::Image;
 use exports::dockpost::provider::mail_files as files;
 use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
@@ -785,49 +788,87 @@ fn changes_or_reset(response: &Response, call: &CallId) -> Result<Option<Changes
 }
 
 impl exports::dockpost::provider::mail_attachments::Guest for Jmap {
-    fn attachments(
-        account: Account,
-        email: String,
-    ) -> Result<Vec<exports::dockpost::provider::mail_attachments::Attachment>, Error> {
-        #[derive(Deserialize)]
-        struct Attachments {
-            #[serde(default)]
-            attachments: Vec<EmailBodyPart>,
-        }
+    fn attachments(account: Account, email: String) -> Result<Vec<Attachment>, Error> {
         let session = session(&account)?;
-        let mut request = Request::new();
-        request.using(dockpost_jmap::MAIL);
-        let call = request.call(
-            "Email/get",
-            serde_json::json!({
-                "accountId": account.remote_id,
-                "ids": [email],
-                "properties": ["attachments"],
-                "bodyProperties": ["partId", "blobId", "size", "name", "type", "disposition", "cid"],
-            }),
-        );
-        let body = send(
-            http::Method::Post,
-            &session.api_url,
-            Some(request.to_json()),
-        )?;
-        let result: GetResponse<Attachments> = Response::parse(&body)
-            .and_then(|r| r.get(&call))
-            .map_err(failed)?;
-        let parts = result.list.into_iter().flat_map(|e| e.attachments);
-        Ok(parts
-            .filter_map(|part| {
-                let blob = part.blob_id.clone()?;
-                Some(exports::dockpost::provider::mail_attachments::Attachment {
-                    url: download_url(&session.download_url, &account.remote_id, &blob, &part),
-                    id: part.part_id.unwrap_or(blob),
-                    name: part.name,
-                    media_type: part.media_type,
-                    size: part.size,
-                })
+        let parts = parts(&session, &account, &email)?.attachments;
+        Ok((parts.into_iter())
+            .filter_map(|part| attachment(&session, &account, part))
+            .collect())
+    }
+}
+
+impl exports::dockpost::provider::mail_embedded::Guest for Jmap {
+    fn images(account: Account, email: String) -> Result<Vec<Image>, Error> {
+        let session = session(&account)?;
+        let parts = parts(&session, &account, &email)?;
+        Ok((parts.images().into_iter())
+            .filter_map(|(content_id, part)| {
+                let file = attachment(&session, &account, part)?;
+                Some(Image { content_id, file })
             })
             .collect())
     }
+}
+
+/// The parts of an email that are files.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Parts {
+    #[serde(default)]
+    attachments: Vec<EmailBodyPart>,
+    /// Images between texts are here, and not always among the attachments (RFC 8621, 4.1.4).
+    #[serde(default)]
+    html_body: Vec<EmailBodyPart>,
+}
+
+impl Parts {
+    /// The images with a content ID, each once.
+    fn images(self) -> Vec<(String, EmailBodyPart)> {
+        let mut found: Vec<(String, EmailBodyPart)> = Vec::new();
+        for part in self.attachments.into_iter().chain(self.html_body) {
+            let Some(id) = &part.cid else { continue };
+            let id = id.trim_matches(['<', '>', ' ']).to_owned();
+            let image = part.media_type.to_ascii_lowercase().starts_with("image/");
+            if image && found.iter().all(|(known, _)| *known != id) {
+                found.push((id, part));
+            }
+        }
+        found
+    }
+}
+
+fn parts(session: &Session, account: &Account, email: &str) -> Result<Parts, Error> {
+    let mut request = Request::new();
+    request.using(dockpost_jmap::MAIL);
+    let call = request.call(
+        "Email/get",
+        serde_json::json!({
+            "accountId": account.remote_id,
+            "ids": [email],
+            "properties": ["attachments", "htmlBody"],
+            "bodyProperties": ["partId", "blobId", "size", "name", "type", "disposition", "cid"],
+        }),
+    );
+    let body = send(
+        http::Method::Post,
+        &session.api_url,
+        Some(request.to_json()),
+    )?;
+    let result: GetResponse<Parts> = Response::parse(&body)
+        .and_then(|r| r.get(&call))
+        .map_err(failed)?;
+    Ok(result.list.into_iter().next().unwrap_or_default())
+}
+
+fn attachment(session: &Session, account: &Account, part: EmailBodyPart) -> Option<Attachment> {
+    let blob = part.blob_id.clone()?;
+    Some(Attachment {
+        url: download_url(&session.download_url, &account.remote_id, &blob, &part),
+        id: part.part_id.unwrap_or(blob),
+        name: part.name,
+        media_type: part.media_type,
+        size: part.size,
+    })
 }
 
 /// The session's `downloadUrl` template filled in (RFC 8620, section 2).
@@ -1199,6 +1240,39 @@ mod tests {
         assert_eq!(
             download_url(template, "A1", "b/1", &part),
             "https://jmap.example.com/download/A1/b%2F1/Q1%20report.pdf?accept=application%2Fpdf"
+        );
+    }
+
+    #[test]
+    fn images_with_a_content_id_are_embedded_once_each() {
+        let part = |id: &str, kind: &str, cid: Option<&str>| {
+            serde_json::json!({
+                "partId": id, "blobId": id, "size": 4, "name": null,
+                "type": kind, "disposition": null, "cid": cid
+            })
+        };
+        let parts: Parts = serde_json::from_value(serde_json::json!({
+            "attachments": [
+                part("2", "image/png", Some("<logo@example.com>")),
+                part("3", "application/pdf", Some("report@example.com")),
+                part("4", "image/png", None)
+            ],
+            "htmlBody": [
+                part("1", "text/html", None),
+                part("2", "image/png", Some("logo@example.com")),
+                part("5", "image/gif", Some("line@example.com"))
+            ]
+        }))
+        .unwrap();
+
+        let images = parts.images();
+
+        let found: Vec<_> = (images.iter())
+            .map(|(cid, part)| (cid.as_str(), part.part_id.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            found,
+            [("logo@example.com", "2"), ("line@example.com", "5")]
         );
     }
 
