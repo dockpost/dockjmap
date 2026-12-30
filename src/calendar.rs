@@ -2,7 +2,7 @@
 //! recurrences, so the provider expands each series within the window itself: an occurrence's
 //! ID is its series' ID and its recurrence ID, such as `c/2026-12-21T10:00:00`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use dockpost_jmap::{GetResponse, Request, Response, Session, SetResponse};
 use occur::Occurrence;
@@ -15,6 +15,7 @@ use occur::spec::codec::jscal::from_jscal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders, Synced};
 use crate::exports::dockpost::provider::calendar_store::{
     self as cal, Account, Changes, Details, Error, Scope,
 };
@@ -25,103 +26,21 @@ const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 const LOCAL: &str = "%Y-%m-%dT%H:%M:%S";
 
 impl cal::Guest for Jmap {
-    /// Checks the events' state first and fetches every event only when it moved on.
     fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Changes, Error> {
-        let remote = Remote::connect(&account)?;
-        let mut request = remote.request();
-        let calendars = request.call("Calendar/get", json!({ "accountId": remote.account }));
-        let probe = request.call(
-            "CalendarEvent/get",
-            json!({ "accountId": remote.account, "ids": [] }),
-        );
-        let response = remote.send(&request)?;
-        let calendars: GetResponse<Calendar> = response.get(&calendars).map_err(failed)?;
-        let probe: GetResponse<Value> = response.get(&probe).map_err(failed)?;
-        let calendars = calendars.list.into_iter().map(Calendar::into_wit).collect();
-        let key = |events: &str| format!("{}-{}/{events}", window.start, window.end);
-        if state.as_deref() == Some(key(&probe.state).as_str()) {
-            return Ok(Changes {
-                calendars,
-                events_reset: false,
-                events: Vec::new(),
-                removed_events: Vec::new(),
-                state,
-                more: false,
-            });
-        }
-        // ponytail: fetches every event ever stored; query by date once calendars get large.
-        let mut request = remote.request();
-        let get = request.call(
-            "CalendarEvent/get",
-            json!({ "accountId": remote.account, "ids": null }),
-        );
-        let events: GetResponse<Value> = remote.send(&request)?.get(&get).map_err(failed)?;
-        Ok(Changes {
-            calendars,
-            events_reset: true,
-            events: events
-                .list
-                .iter()
-                .flat_map(|event| occurrences(event, &window))
-                .collect(),
-            removed_events: Vec::new(),
-            state: Some(key(&events.state)),
-            more: false,
-        })
+        <Jmap as rem::Guest>::sync(account, state, window).map(|synced| synced.changes)
     }
 
     fn create(account: Account, details: Details) -> Result<String, Error> {
-        let remote = Remote::connect(&account)?;
-        let mut event = fields(&details);
-        if let Some(recurrence) = &details.recurrence {
-            event.insert("recurrenceRules".into(), json!([rule(recurrence)]));
-        }
-        let mut request = remote.request();
-        let call = request.call(
-            "CalendarEvent/set",
-            json!({ "accountId": remote.account, "create": { "new": event } }),
-        );
-        let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
-        result.created_id("new").map_err(refused)
+        <Jmap as rem::Guest>::create(account, details, None)
     }
 
-    /// A series keeps its rule unless `details` brings one; moving one of its occurrences
-    /// moves every occurrence by as much.
     fn update(
         account: Account,
         event: String,
         details: Details,
         scope: Scope,
     ) -> Result<(), Error> {
-        let remote = Remote::connect(&account)?;
-        let (id, recurrence) = split(&event);
-        let mut patch = fields(&details);
-        match (recurrence, scope) {
-            (Some(recurrence), Scope::Occurrence) => {
-                patch.remove("calendarIds");
-                let mut overrides = remote.overrides(id)?;
-                overrides.insert(recurrence.to_owned(), Value::Object(patch));
-                remote.update(id, json!({ "recurrenceOverrides": overrides }))
-            }
-            (recurrence, _) => {
-                if let Some(recurrence) = recurrence {
-                    let base = remote.event(id, &["start"])?;
-                    let moved = local(&patch["start"]).zip(parse_local(recurrence));
-                    let start = local(&base["start"])
-                        .zip(moved)
-                        .and_then(|(base, (to, from))| {
-                            base.checked_add(to.duration_since(from)).ok()
-                        });
-                    if let Some(start) = start {
-                        patch.insert("start".into(), json!(format_local(start)));
-                    }
-                }
-                if let Some(recurrence) = &details.recurrence {
-                    patch.insert("recurrenceRules".into(), json!([rule(recurrence)]));
-                }
-                remote.update(id, Value::Object(patch))
-            }
-        }
+        <Jmap as rem::Guest>::update(account, event, details, None, scope)
     }
 
     fn remove(account: Account, event: String, scope: Scope) -> Result<(), Error> {
@@ -151,7 +70,152 @@ impl cal::Guest for Jmap {
     }
 }
 
+impl rem::Guest for Jmap {
+    /// Checks the events' state first and fetches every event only when it moved on.
+    fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Synced, Error> {
+        let remote = Remote::connect(&account)?;
+        let mut request = remote.request();
+        let calendars = request.call("Calendar/get", json!({ "accountId": remote.account }));
+        let probe = request.call(
+            "CalendarEvent/get",
+            json!({ "accountId": remote.account, "ids": [] }),
+        );
+        let response = remote.send(&request)?;
+        let calendars: GetResponse<Calendar> = response.get(&calendars).map_err(failed)?;
+        let probe: GetResponse<Value> = response.get(&probe).map_err(failed)?;
+        let calendars = calendars.list;
+        let defaults: Defaults = calendars.iter().map(Calendar::defaults).collect();
+        let calendars = calendars.into_iter().map(Calendar::into_wit).collect();
+        // The number goes up when more of an event is read, so that all are fetched once more.
+        let key = |events: &str| format!("1/{}-{}/{events}", window.start, window.end);
+        if state.as_deref() == Some(key(&probe.state).as_str()) {
+            let changes = Changes {
+                calendars,
+                events_reset: false,
+                events: Vec::new(),
+                removed_events: Vec::new(),
+                state,
+                more: false,
+            };
+            return Ok(Synced {
+                changes,
+                reminders: Vec::new(),
+            });
+        }
+        // ponytail: fetches every event ever stored; query by date once calendars get large.
+        let mut request = remote.request();
+        let get = request.call(
+            "CalendarEvent/get",
+            json!({ "accountId": remote.account, "ids": null }),
+        );
+        let events: GetResponse<Value> = remote.send(&request)?.get(&get).map_err(failed)?;
+        let state = Some(key(&events.state));
+        let (events, reminders) = (events.list.iter())
+            .flat_map(|event| occurrences(event, &window, &defaults))
+            .map(|(event, minutes)| {
+                let event_id = event.id.clone();
+                let reminders = Reminders {
+                    event: event_id,
+                    minutes,
+                };
+                (event, reminders)
+            })
+            .unzip();
+        let changes = Changes {
+            calendars,
+            events_reset: true,
+            events,
+            removed_events: Vec::new(),
+            state,
+            more: false,
+        };
+        Ok(Synced { changes, reminders })
+    }
+
+    fn create(
+        account: Account,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+    ) -> Result<String, Error> {
+        let remote = Remote::connect(&account)?;
+        let mut event = fields(&details);
+        if let Some(recurrence) = &details.recurrence {
+            event.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+        }
+        if let Some(minutes) = &reminders {
+            event.insert("alerts".into(), alerts(minutes, &Value::Null));
+        }
+        let mut request = remote.request();
+        let call = request.call(
+            "CalendarEvent/set",
+            json!({ "accountId": remote.account, "create": { "new": event } }),
+        );
+        let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
+        result.created_id("new").map_err(refused)
+    }
+
+    /// A series keeps its rule unless `details` brings one; moving one of its occurrences
+    /// moves every occurrence by as much.
+    fn update(
+        account: Account,
+        event: String,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        let remote = Remote::connect(&account)?;
+        let (id, recurrence) = split(&event);
+        let mut patch = fields(&details);
+        match (recurrence, scope) {
+            (Some(recurrence), Scope::Occurrence) => {
+                patch.remove("calendarIds");
+                let mut overrides = remote.overrides(id)?;
+                let was = overrides.get(recurrence).cloned().unwrap_or_default();
+                // An override takes only `alerts`, not `useDefaultAlerts`.
+                let alerts = match &reminders {
+                    Some(minutes) if was["alerts"].is_object() => {
+                        Some(alerts(minutes, &was["alerts"]))
+                    }
+                    Some(minutes) => {
+                        Some(alerts(minutes, &remote.event(id, &["alerts"])?["alerts"]))
+                    }
+                    None => was.get("alerts").cloned(),
+                };
+                patch.extend(alerts.map(|alerts| ("alerts".to_owned(), alerts)));
+                overrides.insert(recurrence.to_owned(), Value::Object(patch));
+                remote.update(id, json!({ "recurrenceOverrides": overrides }))
+            }
+            (recurrence, _) => {
+                if let Some(recurrence) = recurrence {
+                    let base = remote.event(id, &["start"])?;
+                    let moved = local(&patch["start"]).zip(parse_local(recurrence));
+                    let start = local(&base["start"])
+                        .zip(moved)
+                        .and_then(|(base, (to, from))| {
+                            base.checked_add(to.duration_since(from)).ok()
+                        });
+                    if let Some(start) = start {
+                        patch.insert("start".into(), json!(format_local(start)));
+                    }
+                }
+                if let Some(recurrence) = &details.recurrence {
+                    patch.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+                }
+                if let Some(minutes) = &reminders {
+                    let event = remote.event(id, &["alerts"])?;
+                    patch.insert("alerts".into(), alerts(minutes, &event["alerts"]));
+                    patch.insert("useDefaultAlerts".into(), json!(false));
+                }
+                remote.update(id, Value::Object(patch))
+            }
+        }
+    }
+}
+
 const NOT_FOUND: &str = "the event is gone";
+
+/// The alerts each calendar gives its timed and its all-day events, unless they have their own.
+type Defaults = HashMap<String, [Value; 2]>;
 
 /// The session and the account that holds the calendars.
 struct Remote {
@@ -231,6 +295,10 @@ struct Calendar {
     is_default: bool,
     #[serde(default)]
     my_rights: Rights,
+    #[serde(default)]
+    default_alerts_with_time: Value,
+    #[serde(default)]
+    default_alerts_without_time: Value,
 }
 
 #[derive(Deserialize, Default)]
@@ -243,6 +311,12 @@ struct Rights {
 }
 
 impl Calendar {
+    fn defaults(&self) -> (String, [Value; 2]) {
+        let timed = self.default_alerts_with_time.clone();
+        let all_day = self.default_alerts_without_time.clone();
+        (self.id.clone(), [timed, all_day])
+    }
+
     fn into_wit(self) -> cal::Calendar {
         cal::Calendar {
             id: self.id,
@@ -270,8 +344,64 @@ struct Fields {
     free_busy_status: Option<String>,
 }
 
-/// The occurrences of one event within `window`, overrides applied.
-fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
+/// How many minutes before the start an alert shows, if it is one that Dockpost can show.
+// ponytail: alerts at a fixed time are left alone; servers' own clients write offsets.
+fn minutes(alert: &Value, length: Option<Span>) -> Option<u32> {
+    if !matches!(alert["action"].as_str(), None | Some("display")) {
+        return None;
+    }
+    let trigger = &alert["trigger"];
+    let total = |s: Span| {
+        let days = i64::from(s.get_weeks()) * 7 + i64::from(s.get_days());
+        days * 1440 + i64::from(s.get_hours()) * 60 + s.get_minutes() + s.get_seconds() / 60
+    };
+    let mut offset = total(trigger["offset"].as_str()?.parse().ok()?);
+    if trigger["relativeTo"] == json!("end") {
+        offset += total(length?);
+    }
+    u32::try_from(-offset).ok()
+}
+
+/// The reminders of one occurrence, its calendar's if it says so.
+fn reminders(event: &Value, defaults: &Defaults) -> Vec<u32> {
+    let fields: Fields = serde_json::from_value(event.clone()).unwrap_or_default();
+    let calendar = fields.calendar_ids.keys().find_map(|id| defaults.get(id));
+    let alerts = match calendar {
+        Some([timed, all_day]) if event["useDefaultAlerts"] == json!(true) => {
+            let all = fields.show_without_time.unwrap_or(false);
+            if all { all_day } else { timed }
+        }
+        _ => &event["alerts"],
+    };
+    let mut found: Vec<u32> = (alerts.as_object().into_iter().flatten())
+        .filter_map(|(_, alert)| minutes(alert, span(&fields)))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The alerts that give an event these reminders. Of those it had, the ones Dockpost does not
+/// show stay, such as emails.
+fn alerts(reminders: &[u32], was: &Value) -> Value {
+    let mut alerts: Map<String, Value> = (was.as_object().into_iter().flatten())
+        .filter(|(_, alert)| minutes(alert, Some(Span::new())).is_none())
+        .map(|(id, alert)| (id.clone(), alert.clone()))
+        .collect();
+    for minutes in reminders {
+        let trigger = json!({ "@type": "OffsetTrigger", "offset": format!("-PT{minutes}M") });
+        let alert = json!({ "@type": "Alert", "trigger": trigger, "action": "display" });
+        alerts.insert(format!("dockpost-{minutes}"), alert);
+    }
+    Value::Object(alerts)
+}
+
+/// The occurrences of one event within `window`, overrides applied, and their reminders.
+fn occurrences(
+    event: &Value,
+    window: &cal::Span,
+    defaults: &Defaults,
+) -> Vec<(cal::Event, Vec<u32>)> {
     let Some(id) = event["id"].as_str() else {
         return Vec::new();
     };
@@ -281,6 +411,7 @@ fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
     let Some(rules) = rules else {
         return to_event(event, id.to_owned(), None)
             .filter(|e| overlaps(e, window))
+            .map(|e| (e, reminders(event, defaults)))
             .into_iter()
             .collect();
     };
@@ -307,15 +438,15 @@ fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
                     if !key.contains('/') {
                         occurrence[key] = value.clone();
                     }
+                    if key == "alerts" {
+                        occurrence["useDefaultAlerts"] = json!(false);
+                    }
                 }
             }
-            to_event(
-                &occurrence,
-                format!("{id}/{recurrence}"),
-                Some(id.to_owned()),
-            )
+            let id = (format!("{id}/{recurrence}"), Some(id.to_owned()));
+            let event = to_event(&occurrence, id.0, id.1).filter(|e| overlaps(e, window))?;
+            Some((event, reminders(&occurrence, defaults)))
         })
-        .filter(|e| overlaps(e, window))
         .collect()
 }
 
@@ -557,6 +688,47 @@ mod tests {
             start: ms("2026-12-01T00:00:00"),
             end: ms("2027-01-31T00:00:00"),
         }
+    }
+
+    fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
+        let found = super::occurrences(event, window, &Defaults::new());
+        found.into_iter().map(|(event, _)| event).collect()
+    }
+
+    #[test]
+    fn reads_and_writes_reminders() {
+        let alert = |offset: &str, action: &str| json!({ "trigger": { "@type": "OffsetTrigger", "offset": offset }, "action": action });
+        let email = alert("-PT1H", "email");
+        let mut event = json!({
+            "id": "c", "calendarIds": { "b": true }, "start": "2026-12-14T10:00:00",
+            "timeZone": "Europe/Berlin", "duration": "PT45M",
+            "recurrenceRules": [{ "frequency": "weekly", "count": 2 }],
+            "alerts": { "1": alert("-P1DT15M", "display"), "2": alert("PT0S", "display"),
+                "3": alert("PT5M", "display"), "4": email },
+            "recurrenceOverrides": { "2026-12-21T10:00:00": { "alerts": {} } }
+        });
+        let default = [json!({ "1": alert("-PT10M", "display") }), Value::Null];
+        let defaults = Defaults::from([("b".to_owned(), default)]);
+        let read = |event: &Value| -> Vec<Vec<u32>> {
+            let found = super::occurrences(event, &window(), &defaults);
+            found.into_iter().map(|(_, minutes)| minutes).collect()
+        };
+
+        assert_eq!(read(&event), [vec![0, 1455], vec![]]);
+        event["useDefaultAlerts"] = json!(true);
+        assert_eq!(read(&event), [vec![10], vec![]]);
+        event["useDefaultAlerts"] = json!(false);
+
+        let written = alerts(
+            &[90],
+            &json!({ "1": alert("-PT5M", "display"), "4": email }),
+        );
+        assert_eq!(written["4"], email);
+        assert!(written["1"].is_null());
+        event["alerts"] = written;
+        assert_eq!(read(&event)[0], [90]);
+        event["alerts"]["dockpost-90"]["trigger"]["relativeTo"] = json!("end");
+        assert_eq!(read(&event)[0], [45]);
     }
 
     #[test]
