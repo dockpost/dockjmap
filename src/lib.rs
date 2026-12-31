@@ -16,20 +16,22 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.11.0;
-            export dockpost:provider/mail-html@1.11.0;
-            export dockpost:provider/mail-attachments@1.11.0;
-            export dockpost:provider/mail-files@1.11.0;
-            export dockpost:provider/mail-recipients@1.11.0;
-            export dockpost:provider/mail-headers@1.11.0;
-            export dockpost:provider/mail-bodies@1.11.0;
-            export dockpost:provider/mail-search@1.11.0;
-            export dockpost:provider/mail-embedded@1.11.0;
-            export dockpost:provider/mail-folders@1.11.0;
-            export dockpost:provider/mail-rules@1.11.0;
-            export dockpost:provider/calendar-reminders@1.11.0;
-            export dockpost:provider/mail-headers-many@1.11.0;
-            export dockpost:provider/contacts-store@1.11.0;
+            include dockpost:provider/groupware-provider@1.13.0;
+            export dockpost:provider/mail-html@1.13.0;
+            export dockpost:provider/mail-attachments@1.13.0;
+            export dockpost:provider/mail-files@1.13.0;
+            export dockpost:provider/mail-recipients@1.13.0;
+            export dockpost:provider/mail-headers@1.13.0;
+            export dockpost:provider/mail-bodies@1.13.0;
+            export dockpost:provider/mail-search@1.13.0;
+            export dockpost:provider/mail-embedded@1.13.0;
+            export dockpost:provider/mail-folders@1.13.0;
+            export dockpost:provider/mail-rules@1.13.0;
+            export dockpost:provider/calendar-reminders@1.13.0;
+            export dockpost:provider/mail-headers-many@1.13.0;
+            export dockpost:provider/contacts-store@1.13.0;
+            export dockpost:provider/mail-find@1.13.0;
+            export dockpost:provider/mail-source@1.13.0;
         }
     ",
     path: "wit",
@@ -47,8 +49,10 @@ use exports::dockpost::provider::account::{self, SignedIn};
 use exports::dockpost::provider::mail_attachments::Attachment;
 use exports::dockpost::provider::mail_embedded::Image;
 use exports::dockpost::provider::mail_files as files;
+use exports::dockpost::provider::mail_find::{self as find, Query};
 use exports::dockpost::provider::mail_headers as headers;
 use exports::dockpost::provider::mail_recipients::{self as recipients, Addressees};
+use exports::dockpost::provider::mail_source::{self as source, Location};
 use exports::dockpost::provider::mail_store::{self as store, Account, Changes, Error, States};
 
 /// Emails fetched per round, newest first, until all are: 500 is what servers allow at least.
@@ -532,36 +536,113 @@ impl exports::dockpost::provider::mail_search::Guest for Jmap {
         words: Vec<String>,
         limit: u32,
     ) -> Result<Vec<store::Email>, Error> {
+        let conditions = (words.iter())
+            .map(|word| serde_json::json!({ "text": word }))
+            .collect();
+        newest(&account, conditions, limit)
+    }
+}
+
+impl find::Guest for Jmap {
+    fn find(account: Account, query: Query, limit: u32) -> Result<Vec<store::Email>, Error> {
+        newest(&account, conditions(&query)?, limit)
+    }
+}
+
+/// The query as `Email/query` conditions (RFC 8621, section 4.4.1).
+fn conditions(query: &Query) -> Result<Vec<serde_json::Value>, Error> {
+    use serde_json::json;
+    let mut all = Vec::new();
+    for (field, words) in [
+        ("text", &query.words),
+        ("from", &query.from),
+        ("subject", &query.subject),
+    ] {
+        all.extend(words.iter().map(|word| json!({ field: word })));
+    }
+    all.extend(query.to.iter().map(|word| {
+        json!({ "operator": "OR", "conditions": [{ "to": word }, { "cc": word }, { "bcc": word }] })
+    }));
+    if let Some(mailbox) = &query.mailbox {
+        all.push(json!({ "inMailbox": mailbox }));
+    }
+    for (field, ms) in [("after", query.since), ("before", query.before)] {
+        if let Some(ms) = ms {
+            let at = occur::jiff::Timestamp::from_millisecond(ms).map_err(failed)?;
+            all.push(json!({ field: at.to_string() }));
+        }
+    }
+    if query.has_attachment {
+        all.push(json!({ "hasAttachment": true }));
+    }
+    Ok(all)
+}
+
+impl source::Guest for Jmap {
+    fn source(account: Account, email: String) -> Result<Option<Location>, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Whole {
+            blob_id: String,
+        }
         let session = session(&account)?;
         let mut request = Request::new();
         request.using(dockpost_jmap::MAIL);
-        let conditions: Vec<_> = (words.iter())
-            .map(|word| serde_json::json!({ "text": word }))
-            .collect();
-        let query = request.call(
-            "Email/query",
+        let call = request.call(
+            "Email/get",
             serde_json::json!({
                 "accountId": account.remote_id,
-                "filter": { "operator": "AND", "conditions": conditions },
-                "sort": [{ "property": "receivedAt", "isAscending": false }],
-                "limit": limit,
+                "ids": [email],
+                "properties": ["id", "blobId"],
             }),
         );
-        let get =
-            request.email_get_summaries(&account.remote_id, query.reference("Email/query", "/ids"));
         let body = send(
             http::Method::Post,
             &session.api_url,
             Some(request.to_json()),
         )?;
-        let response = Response::parse(&body).map_err(failed)?;
-        // Its IDs come in the order asked for, the emails in any.
-        let found: Found = response.get(&query).map_err(failed)?;
-        let emails: GetResponse<EmailSummary> = response.get(&get).map_err(failed)?;
-        let mut emails: Vec<_> = emails.list.into_iter().map(email).collect();
-        emails.sort_by_key(|e| found.ids.iter().position(|id| *id == e.id));
-        Ok(emails)
+        let result: GetResponse<Whole> = Response::parse(&body)
+            .and_then(|r| r.get(&call))
+            .map_err(failed)?;
+        Ok(result.list.first().map(|whole| {
+            let blob = &whole.blob_id;
+            Location::Url(blob_url(&session, &account.remote_id, blob))
+        }))
     }
+}
+
+/// The newest emails that meet all conditions.
+fn newest(
+    account: &Account,
+    conditions: Vec<serde_json::Value>,
+    limit: u32,
+) -> Result<Vec<store::Email>, Error> {
+    let session = session(account)?;
+    let mut request = Request::new();
+    request.using(dockpost_jmap::MAIL);
+    let query = request.call(
+        "Email/query",
+        serde_json::json!({
+            "accountId": account.remote_id,
+            "filter": { "operator": "AND", "conditions": conditions },
+            "sort": [{ "property": "receivedAt", "isAscending": false }],
+            "limit": limit,
+        }),
+    );
+    let get =
+        request.email_get_summaries(&account.remote_id, query.reference("Email/query", "/ids"));
+    let body = send(
+        http::Method::Post,
+        &session.api_url,
+        Some(request.to_json()),
+    )?;
+    let response = Response::parse(&body).map_err(failed)?;
+    // Its IDs come in the order asked for, the emails in any.
+    let found: Found = response.get(&query).map_err(failed)?;
+    let emails: GetResponse<EmailSummary> = response.get(&get).map_err(failed)?;
+    let mut emails: Vec<_> = emails.list.into_iter().map(email).collect();
+    emails.sort_by_key(|e| found.ids.iter().position(|id| *id == e.id));
+    Ok(emails)
 }
 
 #[derive(Deserialize)]
@@ -1019,12 +1100,16 @@ fn answers(body: &str) -> Result<Vec<serde_json::Value>, Error> {
 
 /// A blob's content as text.
 fn download(session: &Session, account: &str, blob: &str) -> Result<String, Error> {
-    let url = (session.download_url)
+    send(http::Method::Get, &blob_url(session, account, blob), None)
+}
+
+/// Where a blob of text is downloaded.
+fn blob_url(session: &Session, account: &str, blob: &str) -> String {
+    (session.download_url)
         .replace("{accountId}", &percent_encode(account))
         .replace("{blobId}", &percent_encode(blob))
         .replace("{type}", "text%2Fplain")
-        .replace("{name}", "script");
-    send(http::Method::Get, &url, None)
+        .replace("{name}", "text")
 }
 
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -1434,6 +1519,31 @@ mod tests {
         assert_eq!(page_after(500, 0, None, 0), None);
         // Two of the first 500 are gone: the page asked for at 500 began two too late.
         assert_eq!(page_after(500, 500, Some(1198), 2), Some(498));
+    }
+
+    #[test]
+    fn a_query_becomes_one_condition_per_part() {
+        let query = Query {
+            words: vec!["budget".to_owned()],
+            from: vec!["maria".to_owned()],
+            to: vec!["jane".to_owned()],
+            subject: Vec::new(),
+            mailbox: Some("m1".to_owned()),
+            since: Some(1_790_812_800_000),
+            before: None,
+            has_attachment: true,
+        };
+        assert_eq!(
+            serde_json::Value::from(conditions(&query).unwrap()),
+            serde_json::json!([
+                { "text": "budget" },
+                { "from": "maria" },
+                { "operator": "OR", "conditions": [{ "to": "jane" }, { "cc": "jane" }, { "bcc": "jane" }] },
+                { "inMailbox": "m1" },
+                { "after": "2026-10-01T00:00:00Z" },
+                { "hasAttachment": true },
+            ])
+        );
     }
 
     #[test]
