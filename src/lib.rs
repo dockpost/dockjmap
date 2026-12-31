@@ -16,18 +16,20 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.10.0;
-            export dockpost:provider/mail-html@1.10.0;
-            export dockpost:provider/mail-attachments@1.10.0;
-            export dockpost:provider/mail-files@1.10.0;
-            export dockpost:provider/mail-recipients@1.10.0;
-            export dockpost:provider/mail-headers@1.10.0;
-            export dockpost:provider/mail-bodies@1.10.0;
-            export dockpost:provider/mail-search@1.10.0;
-            export dockpost:provider/mail-embedded@1.10.0;
-            export dockpost:provider/mail-folders@1.10.0;
-            export dockpost:provider/mail-rules@1.10.0;
-            export dockpost:provider/calendar-reminders@1.10.0;
+            include dockpost:provider/groupware-provider@1.11.0;
+            export dockpost:provider/mail-html@1.11.0;
+            export dockpost:provider/mail-attachments@1.11.0;
+            export dockpost:provider/mail-files@1.11.0;
+            export dockpost:provider/mail-recipients@1.11.0;
+            export dockpost:provider/mail-headers@1.11.0;
+            export dockpost:provider/mail-bodies@1.11.0;
+            export dockpost:provider/mail-search@1.11.0;
+            export dockpost:provider/mail-embedded@1.11.0;
+            export dockpost:provider/mail-folders@1.11.0;
+            export dockpost:provider/mail-rules@1.11.0;
+            export dockpost:provider/calendar-reminders@1.11.0;
+            export dockpost:provider/mail-headers-many@1.11.0;
+            export dockpost:provider/contacts-store@1.11.0;
         }
     ",
     path: "wit",
@@ -36,6 +38,7 @@ wit_bindgen::generate!({
 });
 
 mod calendar;
+mod contacts;
 mod sieve;
 mod tasks;
 
@@ -75,7 +78,7 @@ impl account::Guest for Jmap {
                 headers: Vec::new(),
                 body: None,
             };
-            let response = http::send(&request).map_err(|error| match error {
+            let response = patiently(&request).map_err(|error| match error {
                 http::Error::NotPermitted(reason) => account::Error::NotPermitted(reason),
                 http::Error::Failed(reason) => account::Error::Unreachable(reason),
             })?;
@@ -422,28 +425,54 @@ impl headers::Guest for Jmap {
         email: String,
         names: Vec<String>,
     ) -> Result<Vec<(String, String)>, Error> {
-        let session = session(&account)?;
-        let properties: Vec<_> = names.iter().map(|n| format!("header:{n}:all")).collect();
-        let mut request = Request::new();
-        request.using(dockpost_jmap::MAIL);
-        let call = request.call(
-            "Email/get",
-            serde_json::json!({
-                "accountId": account.remote_id,
-                "ids": [email],
-                "properties": properties,
-            }),
-        );
-        let body = send(
-            http::Method::Post,
-            &session.api_url,
-            Some(request.to_json()),
-        )?;
-        let result: GetResponse<serde_json::Value> = Response::parse(&body)
-            .and_then(|r| r.get(&call))
-            .map_err(failed)?;
-        Ok(result.list.first().map(raw_headers).unwrap_or_default())
+        let mut found = headers_of(&account, &[email], &names)?;
+        Ok(found.pop().map(|(_, headers)| headers).unwrap_or_default())
     }
+}
+
+type RawHeaders = Vec<(String, String)>;
+
+impl exports::dockpost::provider::mail_headers_many::Guest for Jmap {
+    fn headers(
+        account: Account,
+        emails: Vec<String>,
+        names: Vec<String>,
+    ) -> Result<Vec<(String, RawHeaders)>, Error> {
+        headers_of(&account, &emails, &names)
+    }
+}
+
+fn headers_of(
+    account: &Account,
+    emails: &[String],
+    names: &[String],
+) -> Result<Vec<(String, RawHeaders)>, Error> {
+    let session = session(account)?;
+    let headers = names.iter().map(|n| format!("header:{n}:all"));
+    let properties: Vec<_> = headers.chain(["id".to_owned()]).collect();
+    let mut request = Request::new();
+    request.using(dockpost_jmap::MAIL);
+    let call = request.call(
+        "Email/get",
+        serde_json::json!({
+            "accountId": account.remote_id,
+            "ids": emails,
+            "properties": properties,
+        }),
+    );
+    let body = send(
+        http::Method::Post,
+        &session.api_url,
+        Some(request.to_json()),
+    )?;
+    let result: GetResponse<serde_json::Value> = Response::parse(&body)
+        .and_then(|r| r.get(&call))
+        .map_err(failed)?;
+    let with_id = |email: &serde_json::Value| {
+        let id = email["id"].as_str()?.to_owned();
+        Some((id, raw_headers(email)))
+    };
+    Ok(result.list.iter().filter_map(with_id).collect())
 }
 
 /// The `header:<name>:all` properties of an email, each a list of raw values (RFC 8621,
@@ -925,7 +954,7 @@ fn send_with(
         headers,
         body,
     };
-    let response = http::send(&request).map_err(|error| match error {
+    let response = patiently(&request).map_err(|error| match error {
         http::Error::NotPermitted(url) => Error::NotPermitted(url),
         http::Error::Failed(reason) => Error::Unreachable(reason),
     })?;
@@ -951,11 +980,11 @@ fn methods(
         headers: Vec::new(),
         body: Some(request.to_string()),
     };
-    let response = http::send(&request).map_err(|error| match error {
+    let response = patiently(&request).map_err(|error| match error {
         http::Error::NotPermitted(url) => Error::NotPermitted(url),
         http::Error::Failed(reason) => Error::Unreachable(reason),
     })?;
-    if response.status == 400 {
+    if response.status == 400 && !is_busy(response.status, &response.body) {
         // A problem of the whole request, such as an unknown capability (RFC 8620, 3.6.1).
         return Err(Error::Failed(response.body));
     }
@@ -1091,6 +1120,23 @@ fn innermost_first<'a>(folders: &'a [Placed], top: &str) -> Vec<&'a str> {
     found
 }
 
+/// Whether the server only wants fewer requests at once (RFC 8620, section 3.6.1). Many take four.
+fn is_busy(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("urn:ietf:params:jmap:error:limit")
+}
+
+/// Sends a request, and again after a moment while the server is busy with the account's others.
+fn patiently(request: &http::Request) -> Result<http::Response, http::Error> {
+    for _ in 0..20 {
+        let response = http::send(request)?;
+        if !is_busy(response.status, &response.body) {
+            return Ok(response);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    http::send(request)
+}
+
 /// The body of a successful answer.
 fn accepted(status: u16, body: String) -> Result<String, Error> {
     match status {
@@ -1099,6 +1145,8 @@ fn accepted(status: u16, body: String) -> Result<String, Error> {
         429 | 500.. => Err(Error::Unreachable(format!(
             "the server answered HTTP {status}"
         ))),
+        // Tried again later, not refused for good.
+        status if is_busy(status, &body) => Err(Error::Unreachable("the server is busy".into())),
         status => Err(Error::Failed(format!("the server answered HTTP {status}"))),
     }
 }
@@ -1386,6 +1434,15 @@ mod tests {
         assert_eq!(page_after(500, 0, None, 0), None);
         // Two of the first 500 are gone: the page asked for at 500 began two too late.
         assert_eq!(page_after(500, 500, Some(1198), 2), Some(498));
+    }
+
+    #[test]
+    fn a_busy_server_is_asked_again_and_a_refusal_is_final() {
+        let limit =
+            r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#;
+        let answer = |body: &str| accepted(400, body.to_owned());
+        assert!(matches!(answer(limit), Err(Error::Unreachable(_))));
+        assert!(matches!(answer("{}"), Err(Error::Failed(_))));
     }
 
     #[test]

@@ -44,7 +44,7 @@ impl cal::Guest for Jmap {
     }
 
     fn remove(account: Account, event: String, scope: Scope) -> Result<(), Error> {
-        let remote = Remote::connect(&account)?;
+        let remote = Remote::connect(&account, CALENDARS)?;
         match (split(&event), scope) {
             ((id, Some(recurrence)), Scope::Occurrence) => {
                 let mut overrides = match remote.overrides(id) {
@@ -73,7 +73,7 @@ impl cal::Guest for Jmap {
 impl rem::Guest for Jmap {
     /// Checks the events' state first and fetches every event only when it moved on.
     fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Synced, Error> {
-        let remote = Remote::connect(&account)?;
+        let remote = Remote::connect(&account, CALENDARS)?;
         let mut request = remote.request();
         let calendars = request.call("Calendar/get", json!({ "accountId": remote.account }));
         let probe = request.call(
@@ -137,7 +137,7 @@ impl rem::Guest for Jmap {
         details: Details,
         reminders: Option<Vec<u32>>,
     ) -> Result<String, Error> {
-        let remote = Remote::connect(&account)?;
+        let remote = Remote::connect(&account, CALENDARS)?;
         let mut event = fields(&details);
         if let Some(recurrence) = &details.recurrence {
             event.insert("recurrenceRules".into(), json!([rule(recurrence)]));
@@ -163,7 +163,7 @@ impl rem::Guest for Jmap {
         reminders: Option<Vec<u32>>,
         scope: Scope,
     ) -> Result<(), Error> {
-        let remote = Remote::connect(&account)?;
+        let remote = Remote::connect(&account, CALENDARS)?;
         let (id, recurrence) = split(&event);
         let mut patch = fields(&details);
         match (recurrence, scope) {
@@ -217,29 +217,31 @@ const NOT_FOUND: &str = "the event is gone";
 /// The alerts each calendar gives its timed and its all-day events, unless they have their own.
 type Defaults = HashMap<String, [Value; 2]>;
 
-/// The session and the account that holds the calendars.
-struct Remote {
+/// The session and the account that holds the calendars or contacts.
+pub(crate) struct Remote {
     session: Session,
-    account: String,
+    pub(crate) account: String,
+    capability: &'static str,
 }
 
 impl Remote {
-    fn connect(account: &Account) -> Result<Self, Error> {
+    pub(crate) fn connect(account: &Account, capability: &'static str) -> Result<Self, Error> {
         let session = crate::session(account)?;
-        let calendars = session.primary_accounts.get(CALENDARS).cloned();
+        let own = session.primary_accounts.get(capability).cloned();
         Ok(Self {
-            account: calendars.unwrap_or_else(|| account.remote_id.clone()),
+            account: own.unwrap_or_else(|| account.remote_id.clone()),
             session,
+            capability,
         })
     }
 
-    fn request(&self) -> Request {
+    pub(crate) fn request(&self) -> Request {
         let mut request = Request::new();
-        request.using(CALENDARS);
+        request.using(self.capability);
         request
     }
 
-    fn send(&self, request: &Request) -> Result<Response, Error> {
+    pub(crate) fn send(&self, request: &Request) -> Result<Response, Error> {
         let body = crate::send(
             http::Method::Post,
             &self.session.api_url,
