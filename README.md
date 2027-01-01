@@ -1,8 +1,8 @@
 # Dockjmap
 
 The JMAP provider of [Dockpost](https://github.com/dockpost/dockpost), the open-source,
-add-on based mail client: mail with its folders and rules (Sieve), calendars with reminders, tasks
-and contacts from JMAP servers such as Stalwart.
+add-on based mail client: mail with its folders and rules (Sieve), calendars with reminders and
+guests, tasks and contacts from JMAP servers such as Stalwart.
 
 It is add-on `dockpost.jmap`, a WebAssembly component (`wasm32-wasip2`) that implements
 Dockpost's provider interface, `dockpost:provider`, and builds on the
