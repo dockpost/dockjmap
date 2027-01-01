@@ -807,7 +807,12 @@ fn plan_emails(request: &mut Request, account: &str, progress: Option<&Progress>
     let Some(progress) = progress else {
         return EmailCalls::First(plan_page(request, account, 0));
     };
-    let changes = request.email_changes(account, &progress.state);
+    request.using(MAIL);
+    // Without a limit, a server refuses to hand out the emails of more changes than it allows.
+    let changes = request.call(
+        "Email/changes",
+        serde_json::json!({ "accountId": account, "sinceState": progress.state, "maxChanges": PAGE }),
+    );
     let created =
         request.email_get_summaries(account, changes.reference("Email/changes", "/created"));
     let updated =

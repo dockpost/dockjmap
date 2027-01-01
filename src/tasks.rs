@@ -286,7 +286,7 @@ fn put(
 }
 
 fn send(request: http::Request) -> Result<http::Response, Error> {
-    let reply = http::send(&request).map_err(|error| match error {
+    let reply = crate::patiently(&request).map_err(|error| match error {
         http::Error::NotPermitted(url) => Error::NotPermitted(url),
         http::Error::Failed(reason) => Error::Unreachable(reason),
     })?;
