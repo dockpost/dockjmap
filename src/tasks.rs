@@ -131,6 +131,14 @@ const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 
 /// The account's calendars that keep tasks, as (href, name).
 fn task_lists(account: &Account) -> Result<Vec<(String, String)>, Error> {
+    collections(account, "VTODO")
+}
+
+/// The account's calendars that keep this component, as (href, name).
+pub(crate) fn collections(
+    account: &Account,
+    component: &str,
+) -> Result<Vec<(String, String)>, Error> {
     let home = home(account)?;
     let body = expect(
         dav(
@@ -159,7 +167,7 @@ fn task_lists(account: &Account) -> Result<Vec<(String, String)>, Error> {
             .filter_map(|n| n.attribute("name"))
             .collect();
         // Without the property, a calendar takes every component.
-        if is_calendar && (components.is_empty() || components.contains(&"VTODO")) {
+        if is_calendar && (components.is_empty() || components.contains(&component)) {
             let name = response
                 .descendants()
                 .find(|n| n.has_tag_name((DAV, "displayname")))
@@ -203,7 +211,7 @@ fn home(account: &Account) -> Result<String, Error> {
 }
 
 /// Each response of a multistatus: its href, and its calendar data if it has some.
-fn responses(body: &str) -> Result<Vec<(String, Option<String>)>, Error> {
+pub(crate) fn responses(body: &str) -> Result<Vec<(String, Option<String>)>, Error> {
     let document = roxmltree::Document::parse(body).map_err(crate::failed)?;
     Ok(document
         .descendants()
@@ -232,7 +240,7 @@ fn propfind() -> http::Method {
 }
 
 /// A path on the account's origin, or a URL there, as an absolute URL.
-fn absolute(account: &Account, href: &str) -> Result<String, Error> {
+pub(crate) fn absolute(account: &Account, href: &str) -> Result<String, Error> {
     let base = url::Url::parse(&account.server).map_err(crate::failed)?;
     let url = base.join(href).map_err(crate::failed)?;
     if url.origin() != base.origin() {
@@ -241,7 +249,7 @@ fn absolute(account: &Account, href: &str) -> Result<String, Error> {
     Ok(url.into())
 }
 
-fn dav(
+pub(crate) fn dav(
     method: http::Method,
     url: &str,
     depth: Option<&str>,
@@ -265,7 +273,7 @@ fn dav(
     })
 }
 
-fn put(
+pub(crate) fn put(
     account: &Account,
     href: &str,
     calendar: String,
@@ -285,7 +293,7 @@ fn put(
     })
 }
 
-fn send(request: http::Request) -> Result<http::Response, Error> {
+pub(crate) fn send(request: http::Request) -> Result<http::Response, Error> {
     let reply = crate::patiently(&request).map_err(|error| match error {
         http::Error::NotPermitted(url) => Error::NotPermitted(url),
         http::Error::Failed(reason) => Error::Unreachable(reason),
@@ -301,7 +309,7 @@ fn send(request: http::Request) -> Result<http::Response, Error> {
 }
 
 /// The body of a reply with the `wanted` status, or of any other 2xx.
-fn expect(reply: http::Response, wanted: u16) -> Result<String, Error> {
+pub(crate) fn expect(reply: http::Response, wanted: u16) -> Result<String, Error> {
     if reply.status == wanted || (200..300).contains(&reply.status) {
         Ok(reply.body)
     } else {
@@ -312,7 +320,7 @@ fn expect(reply: http::Response, wanted: u16) -> Result<String, Error> {
     }
 }
 
-fn header(reply: &http::Response, name: &str) -> Option<String> {
+pub(crate) fn header(reply: &http::Response, name: &str) -> Option<String> {
     reply
         .headers
         .iter()
@@ -321,7 +329,7 @@ fn header(reply: &http::Response, name: &str) -> Option<String> {
 }
 
 /// A random number from WASI's random source, which seeds `RandomState`.
-fn random() -> u64 {
+pub(crate) fn random() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
@@ -479,7 +487,7 @@ fn calendar(todo: &[String]) -> String {
 }
 
 /// The content lines of an iCalendar text, continuation lines joined.
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for line in text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
         match (line.strip_prefix([' ', '\t']), lines.last_mut()) {
@@ -510,7 +518,7 @@ fn fold(lines: &[String]) -> String {
 }
 
 /// A content line's name, upper-cased, and its value; parameters are dropped.
-fn property(line: &str) -> (String, &str) {
+pub(crate) fn property(line: &str) -> (String, &str) {
     let Some(colon) = value_start(line) else {
         return (String::new(), "");
     };
