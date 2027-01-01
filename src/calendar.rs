@@ -15,11 +15,12 @@ use occur::spec::codec::jscal::from_jscal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders, Synced};
+use crate::exports::dockpost::provider::calendar_guests::{self as gst, Invited, Meeting, Synced};
+use crate::exports::dockpost::provider::calendar_reminders::{self as rem, Reminders};
 use crate::exports::dockpost::provider::calendar_store::{
     self as cal, Account, Changes, Details, Error, Scope,
 };
-use crate::{Jmap, http};
+use crate::{Jmap, guests, http};
 use crate::{failed, refused};
 
 const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
@@ -47,18 +48,24 @@ impl cal::Guest for Jmap {
         let remote = Remote::connect(&account, CALENDARS)?;
         match (split(&event), scope) {
             ((id, Some(recurrence)), Scope::Occurrence) => {
-                let mut overrides = match remote.overrides(id) {
+                let (mut overrides, event) = match remote.overrides(id) {
                     Err(Error::Failed(reason)) if reason == NOT_FOUND => return Ok(()),
                     found => found?,
                 };
                 overrides.insert(recurrence.to_owned(), json!({ "excluded": true }));
-                remote.update(id, json!({ "recurrenceOverrides": overrides }))
+                let patch = json!({ "recurrenceOverrides": overrides });
+                remote.update(id, patch, guests::concerns_guests(&event))
             }
             ((id, _), _) => {
+                let tells = match remote.event(id, &guests::PEOPLE) {
+                    Err(Error::Failed(reason)) if reason == NOT_FOUND => return Ok(()),
+                    found => guests::concerns_guests(&found?),
+                };
                 let mut request = remote.request();
                 let call = request.call(
                     "CalendarEvent/set",
-                    json!({ "accountId": remote.account, "destroy": [id] }),
+                    json!({ "accountId": remote.account, "destroy": [id],
+                        "sendSchedulingMessages": tells }),
                 );
                 let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
                 match result.destroy_refused(id) {
@@ -71,6 +78,38 @@ impl cal::Guest for Jmap {
 }
 
 impl rem::Guest for Jmap {
+    fn sync(
+        account: Account,
+        state: Option<String>,
+        window: cal::Span,
+    ) -> Result<rem::Synced, Error> {
+        let synced = <Jmap as gst::Guest>::sync(account, state, window)?;
+        Ok(rem::Synced {
+            changes: synced.changes,
+            reminders: synced.reminders,
+        })
+    }
+
+    fn create(
+        account: Account,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+    ) -> Result<String, Error> {
+        <Jmap as gst::Guest>::create(account, details, reminders, None)
+    }
+
+    fn update(
+        account: Account,
+        event: String,
+        details: Details,
+        reminders: Option<Vec<u32>>,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        <Jmap as gst::Guest>::update(account, event, details, reminders, None, scope)
+    }
+}
+
+impl gst::Guest for Jmap {
     /// Checks the events' state first and fetches every event only when it moved on.
     fn sync(account: Account, state: Option<String>, window: cal::Span) -> Result<Synced, Error> {
         let remote = Remote::connect(&account, CALENDARS)?;
@@ -87,7 +126,7 @@ impl rem::Guest for Jmap {
         let defaults: Defaults = calendars.iter().map(Calendar::defaults).collect();
         let calendars = calendars.into_iter().map(Calendar::into_wit).collect();
         // The number goes up when more of an event is read, so that all are fetched once more.
-        let key = |events: &str| format!("1/{}-{}/{events}", window.start, window.end);
+        let key = |events: &str| format!("2/{}-{}/{events}", window.start, window.end);
         if state.as_deref() == Some(key(&probe.state).as_str()) {
             let changes = Changes {
                 calendars,
@@ -100,6 +139,8 @@ impl rem::Guest for Jmap {
             return Ok(Synced {
                 changes,
                 reminders: Vec::new(),
+                meetings: Vec::new(),
+                invites: true,
             });
         }
         // ponytail: fetches every event ever stored; query by date once calendars get large.
@@ -110,45 +151,56 @@ impl rem::Guest for Jmap {
         );
         let events: GetResponse<Value> = remote.send(&request)?.get(&get).map_err(failed)?;
         let state = Some(key(&events.state));
-        let (events, reminders) = (events.list.iter())
-            .flat_map(|event| occurrences(event, &window, &defaults))
-            .map(|(event, minutes)| {
-                let event_id = event.id.clone();
-                let reminders = Reminders {
-                    event: event_id,
-                    minutes,
-                };
-                (event, reminders)
-            })
-            .unzip();
+        let (mut found, mut reminders, mut meetings) = (Vec::new(), Vec::new(), Vec::new());
+        for (event, minutes, meeting) in
+            (events.list.iter()).flat_map(|event| occurrences(event, &window, &defaults))
+        {
+            reminders.push(Reminders {
+                event: event.id.clone(),
+                minutes,
+            });
+            meetings.extend(meeting);
+            found.push(event);
+        }
         let changes = Changes {
             calendars,
             events_reset: true,
-            events,
+            events: found,
             removed_events: Vec::new(),
             state,
             more: false,
         };
-        Ok(Synced { changes, reminders })
+        Ok(Synced {
+            changes,
+            reminders,
+            meetings,
+            // Whoever asks for it gets it done (`sendSchedulingMessages`).
+            invites: true,
+        })
     }
 
     fn create(
         account: Account,
         details: Details,
         reminders: Option<Vec<u32>>,
+        invited: Option<Invited>,
     ) -> Result<String, Error> {
         let remote = Remote::connect(&account, CALENDARS)?;
         let mut event = fields(&details);
         if let Some(recurrence) = &details.recurrence {
-            event.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+            event.insert(RULE.into(), rule(recurrence));
         }
         if let Some(minutes) = &reminders {
             event.insert("alerts".into(), alerts(minutes, &Value::Null));
         }
+        if let Some(invited) = &invited {
+            event.extend(guests::invite(invited, &Value::Null));
+        }
         let mut request = remote.request();
         let call = request.call(
             "CalendarEvent/set",
-            json!({ "accountId": remote.account, "create": { "new": event } }),
+            json!({ "accountId": remote.account, "create": { "new": event },
+                "sendSchedulingMessages": invited.is_some() }),
         );
         let result: SetResponse = remote.send(&request)?.get(&call).map_err(failed)?;
         result.created_id("new").map_err(refused)
@@ -161,6 +213,7 @@ impl rem::Guest for Jmap {
         event: String,
         details: Details,
         reminders: Option<Vec<u32>>,
+        invited: Option<Invited>,
         scope: Scope,
     ) -> Result<(), Error> {
         let remote = Remote::connect(&account, CALENDARS)?;
@@ -169,8 +222,20 @@ impl rem::Guest for Jmap {
         match (recurrence, scope) {
             (Some(recurrence), Scope::Occurrence) => {
                 patch.remove("calendarIds");
-                let mut overrides = remote.overrides(id)?;
+                let (mut overrides, event) = remote.overrides(id)?;
                 let was = overrides.get(recurrence).cloned().unwrap_or_default();
+                let tells = guests::concerns_guests(&event);
+                let mut usual = event.clone();
+                usual["start"] = json!(recurrence);
+                for (key, value) in was.as_object().into_iter().flatten() {
+                    usual[key] = value.clone();
+                }
+                if tells && other_time(&usual, &patch) {
+                    let people = guests::ask_again(&event, &usual["participants"]);
+                    patch.insert("participants".into(), people);
+                } else if let Some(people) = was.get("participants") {
+                    patch.insert("participants".into(), people.clone());
+                }
                 // An override takes only `alerts`, not `useDefaultAlerts`.
                 let alerts = match &reminders {
                     Some(minutes) if was["alerts"].is_object() => {
@@ -183,33 +248,105 @@ impl rem::Guest for Jmap {
                 };
                 patch.extend(alerts.map(|alerts| ("alerts".to_owned(), alerts)));
                 overrides.insert(recurrence.to_owned(), Value::Object(patch));
-                remote.update(id, json!({ "recurrenceOverrides": overrides }))
+                remote.update(id, json!({ "recurrenceOverrides": overrides }), tells)
             }
             (recurrence, _) => {
+                let before = remote.event(id, &SCHEDULE)?;
                 if let Some(recurrence) = recurrence {
-                    let base = remote.event(id, &["start"])?;
                     let moved = local(&patch["start"]).zip(parse_local(recurrence));
-                    let start = local(&base["start"])
-                        .zip(moved)
-                        .and_then(|(base, (to, from))| {
-                            base.checked_add(to.duration_since(from)).ok()
-                        });
+                    let start =
+                        local(&before["start"])
+                            .zip(moved)
+                            .and_then(|(base, (to, from))| {
+                                base.checked_add(to.duration_since(from)).ok()
+                            });
                     if let Some(start) = start {
                         patch.insert("start".into(), json!(format_local(start)));
                     }
                 }
-                if let Some(recurrence) = &details.recurrence {
-                    patch.insert("recurrenceRules".into(), json!([rule(recurrence)]));
+                let old = rules(&before);
+                let new = details.recurrence.as_ref().map(rule);
+                // Versions before 0.15 wrote only the old form, which nobody else understood.
+                if let Some(rule) = new.or_else(|| old.first().cloned()) {
+                    patch.insert(RULE.into(), rule);
+                    if before.get(OLD_RULES).is_some() {
+                        patch.insert(OLD_RULES.into(), Value::Null);
+                    }
                 }
                 if let Some(minutes) = &reminders {
                     let event = remote.event(id, &["alerts"])?;
                     patch.insert("alerts".into(), alerts(minutes, &event["alerts"]));
                     patch.insert("useDefaultAlerts".into(), json!(false));
                 }
-                remote.update(id, Value::Object(patch))
+                let mut tells = guests::concerns_guests(&before);
+                let mut people = before["participants"].clone();
+                if let Some(invited) = &invited {
+                    let new = guests::invite(invited, &people);
+                    people = new["participants"].clone();
+                    patch.extend(new);
+                    tells = true;
+                }
+                if tells && people.is_object() && other_time(&before, &patch) {
+                    patch.insert("participants".into(), guests::ask_again(&before, &people));
+                }
+                remote.update(id, Value::Object(patch), tells)
             }
         }
     }
+
+    /// Only asked where nobody invites.
+    fn object(_: Account, _: String) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+}
+
+/// How an event repeats, as the revision of JSCalendar has it that JMAP for Calendars builds on.
+const RULE: &str = "recurrenceRule";
+/// The same in RFC 8984: a list.
+const OLD_RULES: &str = "recurrenceRules";
+
+fn rules(event: &Value) -> Vec<Value> {
+    match &event[RULE] {
+        rule @ Value::Object(_) => vec![rule.clone()],
+        _ => event[OLD_RULES].as_array().cloned().unwrap_or_default(),
+    }
+}
+
+/// What tells when an event is, and who takes part.
+const SCHEDULE: [&str; 10] = [
+    "start",
+    "duration",
+    "timeZone",
+    "showWithoutTime",
+    RULE,
+    OLD_RULES,
+    "recurrenceOverrides",
+    guests::PEOPLE[0],
+    guests::PEOPLE[1],
+    guests::PEOPLE[2],
+];
+
+/// Whether `patch` gives an event another time.
+fn other_time(event: &Value, patch: &Map<String, Value>) -> bool {
+    let of = |event: Value| {
+        let found = to_event(&event, String::new(), None);
+        found.map(|e| match e.time {
+            cal::Time::Timed(span) => (span.start, span.end, String::new()),
+            cal::Time::AllDay(days) => (0, 0, format!("{}/{}", days.start, days.end)),
+        })
+    };
+    let mut before = event.clone();
+    before["calendarIds"] = json!({ "any": true });
+    let mut after = before.clone();
+    for key in ["start", "duration", "timeZone", "showWithoutTime"] {
+        if let Some(value) = patch.get(key) {
+            after[key] = value.clone();
+        }
+    }
+    let repeats = patch
+        .get(RULE)
+        .is_some_and(|new| rules(event).first() != Some(new));
+    repeats || of(before) != of(after)
 }
 
 const NOT_FOUND: &str = "the event is gone";
@@ -264,20 +401,21 @@ impl Remote {
             .ok_or_else(|| Error::Failed(NOT_FOUND.to_owned()))
     }
 
-    /// The series' overrides, written back whole: a patch into a missing map fails.
-    fn overrides(&self, id: &str) -> Result<Map<String, Value>, Error> {
-        let event = self.event(id, &["recurrenceOverrides"])?;
-        Ok(event["recurrenceOverrides"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default())
+    /// The series' overrides, written back whole, as a patch into a missing map fails; and its
+    /// time and people.
+    fn overrides(&self, id: &str) -> Result<(Map<String, Value>, Value), Error> {
+        let event = self.event(id, &SCHEDULE)?;
+        let overrides = event["recurrenceOverrides"].as_object().cloned();
+        Ok((overrides.unwrap_or_default(), event))
     }
 
-    fn update(&self, id: &str, patch: Value) -> Result<(), Error> {
+    /// Changes an event; the server writes to its guests if it `tells` them.
+    fn update(&self, id: &str, patch: Value, tells: bool) -> Result<(), Error> {
         let mut request = self.request();
         let call = request.call(
             "CalendarEvent/set",
-            json!({ "accountId": self.account, "update": { id: patch } }),
+            json!({ "accountId": self.account, "update": { id: patch },
+                "sendSchedulingMessages": tells }),
         );
         let result: SetResponse = self.send(&request)?.get(&call).map_err(failed)?;
         match result.refused(id) {
@@ -398,27 +536,25 @@ fn alerts(reminders: &[u32], was: &Value) -> Value {
     Value::Object(alerts)
 }
 
-/// The occurrences of one event within `window`, overrides applied, and their reminders.
+/// The occurrences of one event within `window`, overrides applied, their reminders and guests.
 fn occurrences(
     event: &Value,
     window: &cal::Span,
     defaults: &Defaults,
-) -> Vec<(cal::Event, Vec<u32>)> {
+) -> Vec<(cal::Event, Vec<u32>, Option<Meeting>)> {
     let Some(id) = event["id"].as_str() else {
         return Vec::new();
     };
-    let rules = event["recurrenceRules"]
-        .as_array()
-        .filter(|r| !r.is_empty());
-    let Some(rules) = rules else {
+    let rules = rules(event);
+    if rules.is_empty() {
         return to_event(event, id.to_owned(), None)
             .filter(|e| overlaps(e, window))
-            .map(|e| (e, reminders(event, defaults)))
+            .map(|e| (e, reminders(event, defaults), guests::meeting(event, id)))
             .into_iter()
             .collect();
-    };
+    }
     let overrides = event["recurrenceOverrides"].as_object();
-    let mut starts = expand(event, rules, window);
+    let mut starts = expand(event, &rules, window);
     starts.extend(
         overrides
             .into_iter()
@@ -447,7 +583,8 @@ fn occurrences(
             }
             let id = (format!("{id}/{recurrence}"), Some(id.to_owned()));
             let event = to_event(&occurrence, id.0, id.1).filter(|e| overlaps(e, window))?;
-            Some((event, reminders(&occurrence, defaults)))
+            let meeting = guests::meeting(&occurrence, &event.id);
+            Some((event, reminders(&occurrence, defaults), meeting))
         })
         .collect()
 }
@@ -694,7 +831,7 @@ mod tests {
 
     fn occurrences(event: &Value, window: &cal::Span) -> Vec<cal::Event> {
         let found = super::occurrences(event, window, &Defaults::new());
-        found.into_iter().map(|(event, _)| event).collect()
+        found.into_iter().map(|(event, ..)| event).collect()
     }
 
     #[test]
@@ -713,7 +850,7 @@ mod tests {
         let defaults = Defaults::from([("b".to_owned(), default)]);
         let read = |event: &Value| -> Vec<Vec<u32>> {
             let found = super::occurrences(event, &window(), &defaults);
-            found.into_iter().map(|(_, minutes)| minutes).collect()
+            found.into_iter().map(|(_, minutes, _)| minutes).collect()
         };
 
         assert_eq!(read(&event), [vec![0, 1455], vec![]]);
@@ -738,7 +875,8 @@ mod tests {
         let event = json!({
             "id": "c", "calendarIds": { "b": true }, "title": "Standup",
             "start": "2026-12-14T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT15M",
-            "recurrenceRules": [{ "frequency": "weekly", "count": 4 }],
+            "recurrenceRule": { "frequency": "weekly", "count": 4 },
+            "recurrenceRules": [{ "frequency": "daily" }],
             "recurrenceOverrides": {
                 "2026-12-21T10:00:00": { "excluded": true },
                 "2026-12-28T10:00:00": { "title": "Retro", "start": "2026-12-28T11:00:00" }
