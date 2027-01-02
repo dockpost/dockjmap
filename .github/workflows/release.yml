@@ -32,7 +32,7 @@ jobs:
         run: cargo test --locked && scripts/dist.sh
 
       - name: Install dockpost-package
-        run: cargo install --locked --git https://github.com/dockpost/dockpost --rev fd1a62d81394722a1aa7ce0d81382ac29fe989fd dockpost-package
+        run: cargo install --locked --git https://github.com/dockpost/dockpost --rev d37e24bb88b16c509d5e1ebe4af8b3702de02a1f dockpost-package
 
       - name: Pack and sign
         env:

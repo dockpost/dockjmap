@@ -1,4 +1,4 @@
-package dockpost:provider@1.15.0;
+package dockpost:provider@1.16.0;
 
 /// HTTP on an add-on's behalf, provided by the core. The core allows only the
 /// origin of the account being served, with its credentials attached, and the
@@ -591,6 +591,17 @@ interface mail-meetings {
     send: func(account: account, message: outgoing, calendar: string) -> result<_, error>;
 }
 
+/// Implemented by mail providers whose accounts can send from more addresses than their own.
+/// Since 1.16. Without it, messages go out from the account's own address only.
+interface mail-senders {
+    use types.{account, error};
+
+    /// The addresses the server lets the account send from. `none` if it cannot tell: the user
+    /// then names them. A message whose `from` is another address than the account's own has to
+    /// go out from that one or fail.
+    addresses: func(account: account) -> result<option<list<string>>, error>;
+}
+
 /// Implemented by mail providers that name the images inside a message. Since 1.7. Its HTML
 /// refers to them as `cid:` and their content ID; the core shows them in their place.
 interface mail-embedded {
@@ -1173,6 +1184,12 @@ world mail-answers-provider {
 world mail-meetings-provider {
     include mail-provider;
     export mail-meetings;
+}
+
+/// A mail provider whose accounts can have several sender addresses. Since 1.16.
+world mail-senders-provider {
+    include mail-provider;
+    export mail-senders;
 }
 
 /// A mail provider that names the images inside a message. Since 1.7.
