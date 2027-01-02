@@ -1,7 +1,7 @@
 id       = "dockpost.jmap"
-version  = "0.15.0"
+version  = "0.16.0"
 key      = "RWRtZuvlVrvlvGNoqGd7gfbGBwNwriiML3CuRaXeGEVFcNRLtU1bTzUP"
-requires = ["dockpost.provider ^1.15"]
+requires = ["dockpost.provider ^1.16"]
 provides = ["mail.store", "calendar.store", "tasks.store", "contacts.store"]
 network  = []
 

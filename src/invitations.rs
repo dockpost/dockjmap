@@ -12,6 +12,7 @@ use crate::dockpost::provider::http;
 use crate::exports::dockpost::provider::calendar_files as objects;
 use crate::exports::dockpost::provider::mail_answers::{self as answers, Answer};
 use crate::exports::dockpost::provider::mail_invitations::{self as invitations, Invitation};
+use crate::exports::dockpost::provider::mail_senders as senders;
 use crate::exports::dockpost::provider::mail_store::{Account, Error, Outgoing};
 use crate::{Context, MAIL, Parts, failed, tasks};
 
@@ -59,6 +60,19 @@ impl invitations::Guest for crate::Jmap {
             aliases: identities.list.into_iter().map(|i| i.email).collect(),
             served: None,
         }))
+    }
+}
+
+impl senders::Guest for crate::Jmap {
+    fn addresses(account: Account) -> Result<Option<Vec<String>>, Error> {
+        let asked = [("Identity/get", json!({ "accountId": account.remote_id }))];
+        let answers = crate::methods(&crate::session(&account)?, &[MAIL, SUBMISSION], &asked)?;
+        let identities = answers.into_iter().next().unwrap_or_default();
+        let identities: GetResponse<Identity> =
+            serde_json::from_value(identities).map_err(failed)?;
+        let addresses = identities.list.into_iter().map(|i| i.email);
+        // `*@example.com` allows a whole domain, which is no address to choose.
+        Ok(Some(addresses.filter(|a| !a.contains('*')).collect()))
     }
 }
 

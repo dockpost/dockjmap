@@ -16,26 +16,27 @@ wit_bindgen::generate!({
     inline: "
         package dockpost:jmap;
         world jmap {
-            include dockpost:provider/groupware-provider@1.15.0;
-            export dockpost:provider/mail-html@1.15.0;
-            export dockpost:provider/mail-attachments@1.15.0;
-            export dockpost:provider/mail-files@1.15.0;
-            export dockpost:provider/mail-recipients@1.15.0;
-            export dockpost:provider/mail-headers@1.15.0;
-            export dockpost:provider/mail-bodies@1.15.0;
-            export dockpost:provider/mail-search@1.15.0;
-            export dockpost:provider/mail-embedded@1.15.0;
-            export dockpost:provider/mail-folders@1.15.0;
-            export dockpost:provider/mail-rules@1.15.0;
-            export dockpost:provider/calendar-reminders@1.15.0;
-            export dockpost:provider/mail-headers-many@1.15.0;
-            export dockpost:provider/contacts-store@1.15.0;
-            export dockpost:provider/mail-find@1.15.0;
-            export dockpost:provider/mail-source@1.15.0;
-            export dockpost:provider/mail-invitations@1.15.0;
-            export dockpost:provider/mail-answers@1.15.0;
-            export dockpost:provider/calendar-files@1.15.0;
-            export dockpost:provider/calendar-guests@1.15.0;
+            include dockpost:provider/groupware-provider@1.16.0;
+            export dockpost:provider/mail-html@1.16.0;
+            export dockpost:provider/mail-attachments@1.16.0;
+            export dockpost:provider/mail-files@1.16.0;
+            export dockpost:provider/mail-recipients@1.16.0;
+            export dockpost:provider/mail-headers@1.16.0;
+            export dockpost:provider/mail-bodies@1.16.0;
+            export dockpost:provider/mail-search@1.16.0;
+            export dockpost:provider/mail-embedded@1.16.0;
+            export dockpost:provider/mail-folders@1.16.0;
+            export dockpost:provider/mail-rules@1.16.0;
+            export dockpost:provider/calendar-reminders@1.16.0;
+            export dockpost:provider/mail-headers-many@1.16.0;
+            export dockpost:provider/contacts-store@1.16.0;
+            export dockpost:provider/mail-find@1.16.0;
+            export dockpost:provider/mail-source@1.16.0;
+            export dockpost:provider/mail-invitations@1.16.0;
+            export dockpost:provider/mail-answers@1.16.0;
+            export dockpost:provider/mail-senders@1.16.0;
+            export dockpost:provider/calendar-files@1.16.0;
+            export dockpost:provider/calendar-guests@1.16.0;
         }
     ",
     path: "wit",
@@ -1284,8 +1285,10 @@ impl Context {
                 .ok_or_else(|| Error::Failed(format!("the account has no {role} folder")))
         };
         let identities: GetResponse<Identity> = response.get(&identities).map_err(failed)?;
-        let identity = sending_as(identities.list, message.from.as_ref())
-            .ok_or_else(|| Error::Failed("the account has no identity to send as".to_owned()))?;
+        // What signing in may have named the account.
+        let named = session.accounts.get(remote).map(|a| a.name.as_str());
+        let own = [Some(session.username.as_str()), named];
+        let identity = sending_as(identities.list, message.from.as_ref(), &own)?;
         let reply = match reply {
             Some(call) => {
                 let found: GetResponse<ReplyHeaders> = response.get(&call).map_err(failed)?;
@@ -1502,21 +1505,33 @@ fn email(email: EmailSummary) -> store::Email {
     }
 }
 
-/// The identity with the sender's address, else the first: an alias may have none of its own.
-/// It carries the name the user chose, if any.
-fn sending_as(identities: Vec<Identity>, from: Option<&store::Address>) -> Option<Identity> {
-    let at = from
-        .and_then(|from| {
-            identities
-                .iter()
-                .position(|i| i.email.eq_ignore_ascii_case(&from.email))
-        })
-        .unwrap_or(0);
-    let mut identity = identities.into_iter().nth(at)?;
+/// The identity with the sender's address, under the name the user chose, if any. Only for the
+/// account's own address the first one will do: a server may have no identity for the name one
+/// signs in with. For any other, the message would go out from an address nobody chose.
+fn sending_as(
+    identities: Vec<Identity>,
+    from: Option<&store::Address>,
+    own: &[Option<&str>],
+) -> Result<Identity, Error> {
+    let at = match from {
+        None => 0,
+        Some(from) => identities
+            .iter()
+            .position(|i| i.email.eq_ignore_ascii_case(&from.email))
+            .or_else(|| {
+                let same = |name: &&str| name.eq_ignore_ascii_case(&from.email);
+                own.iter().flatten().any(same).then_some(0)
+            })
+            .ok_or_else(|| {
+                Error::Failed(format!("the server does not send from {}", from.email))
+            })?,
+    };
+    let mut identity = (identities.into_iter().nth(at))
+        .ok_or_else(|| Error::Failed("the account has no identity to send as".to_owned()))?;
     if let Some(name) = from.and_then(|from| from.name.clone()) {
         identity.name = name;
     }
-    Some(identity)
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -1697,7 +1712,8 @@ mod tests {
             email: email.to_owned(),
         };
         let picked = |from: Option<store::Address>| {
-            let identity = sending_as(identities.clone(), from.as_ref()).unwrap();
+            let identity =
+                sending_as(identities.clone(), from.as_ref(), &[Some("me@example.com")]).unwrap();
             (identity.id, identity.name)
         };
         let pair = |id: &str, name: &str| (id.to_owned(), name.to_owned());
@@ -1708,10 +1724,13 @@ mod tests {
             pair("2", "Jane Doe")
         );
         assert_eq!(
-            picked(Some(from("alias@example.com"))),
-            pair("1", "Jane Doe")
+            picked(Some(from("Me@example.com"))),
+            pair("1", "Jane Doe"),
+            "the account's own address"
         );
-        assert!(sending_as(Vec::new(), None).is_none());
+        let other = from("alias@example.com");
+        assert!(sending_as(identities.clone(), Some(&other), &[]).is_err());
+        assert!(sending_as(Vec::new(), None, &[]).is_err());
     }
 
     #[test]
